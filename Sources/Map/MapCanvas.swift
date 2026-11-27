@@ -186,6 +186,7 @@ struct MapCanvas: RepresentableBase {
             }
             overlay.map = map
             overlay.model = model
+            overlay.startLink()
             let b = model.visibleBox
             map.setRegion(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: b.center.lat, longitude: b.center.lon),
                                              span: MKCoordinateSpan(latitudeDelta: min(b.latSpan, 150), longitudeDelta: min(b.lonSpan, 300))), animated: false)
@@ -198,7 +199,6 @@ struct MapCanvas: RepresentableBase {
             click.delaysPrimaryMouseButtonEvents = false
             map.addGestureRecognizer(click)
             #endif
-            overlay.startLink()
             timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.slowUpdate() }
             }
@@ -356,9 +356,11 @@ struct MapCanvas: RepresentableBase {
         nonisolated func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
             MainActor.assumeIsolated { regionChanged() }
         }
+        #if os(iOS)
         nonisolated func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
             MainActor.assumeIsolated { overlay.render() }
         }
+        #endif
 
         private func regionChanged() {
             let r = map.region
@@ -384,8 +386,9 @@ struct MapCanvas: RepresentableBase {
             }
         }
 
-        nonisolated func mapView(_ mapView: MKMapView, didSelect annotation: any MKAnnotation) {
+        nonisolated func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
             MainActor.assumeIsolated {
+                guard let annotation = view.annotation else { return }
                 if let a = annotation as? AirportAnnotation { model.selectAirport(a.airport) }
                 mapView.deselectAnnotation(annotation, animated: false)
             }

@@ -6,11 +6,15 @@ import AppKit
 /// bottom of the stack so whoever is using the Mac isn't disturbed; tools/mac_capture.sh grabs ONLY this window.
 enum MacTestHarness {
     static var window: NSWindow?
+    /// The harness window sits behind everything, so macOS App Nap would freeze its timers; opt out while testing.
+    static var activity: NSObjectProtocol?
 
     @MainActor static func startIfAsked(model: AppModel) {
         let d = UserDefaults.standard
         guard d.bool(forKey: "fmHarness") else { return }
         NSApp.setActivationPolicy(.accessory)
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical, .idleDisplaySleepDisabled],
+                                                         reason: "UI test capture")
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.0))
             let w = d.double(forKey: "fmWinW") > 0 ? d.double(forKey: "fmWinW") : 1360

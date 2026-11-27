@@ -17,7 +17,7 @@ enum MapLook: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-struct Settings: Codable, Equatable {
+struct AppSettings: Codable, Equatable {
     var units = Units()
     var look: MapLook = .dark
     var showLabels = true
@@ -27,8 +27,8 @@ struct Settings: Codable, Equatable {
     var filter = FlightFilter()
 
     static let key = "settings.v1"
-    static func load() -> Settings {
-        guard let d = UserDefaults.standard.data(forKey: key), let s = try? JSONDecoder().decode(Settings.self, from: d) else { return Settings() }
+    static func load() -> AppSettings {
+        guard let d = UserDefaults.standard.data(forKey: key), let s = try? JSONDecoder().decode(AppSettings.self, from: d) else { return AppSettings() }
         return s
     }
     func save() { if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: Self.key) } }
@@ -76,7 +76,7 @@ final class AppModel {
     @ObservationIgnored private(set) var breadcrumbs: [String: [TrackPoint]] = [:]
 
     // View state
-    var settings = Settings.load() { didSet { if settings != oldValue { settings.save(); filterVersion += 1 } } }
+    var settings = AppSettings.load() { didSet { if settings != oldValue { settings.save(); filterVersion += 1 } } }
     var visibleBox = GeoBox(center: Geo.Point(lat: 39, lon: -96), latSpan: 30, lonSpan: 50)
     var selectedHex: String? { didSet { if selectedHex != oldValue { selectionChanged() } } }
     var selectedAirport: Airport?
@@ -114,11 +114,12 @@ final class AppModel {
 
     init() {
         let d = UserDefaults.standard
+        if d.bool(forKey: "fmLog") { setvbuf(stdout, nil, _IOLBF, 0) }   // test log lines reach the file immediately
         sampleMode = d.bool(forKey: "sample")
         uiTest = d.bool(forKey: "uiTest")
         let base = d.string(forKey: "feedBase").flatMap(URL.init(string:))
         client = FeedClient(overrideBase: base)
-        if sampleMode { settings = Settings() }
+        if sampleMode { settings = AppSettings() }
         visibleBox = Self.startingView(sample: sampleMode)
         if let saved = d.string(forKey: "lastView"), !sampleMode, d.string(forKey: "view") == nil {
             let p = saved.split(separator: ",").compactMap { Double($0) }

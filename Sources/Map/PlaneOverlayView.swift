@@ -22,7 +22,6 @@ final class PlaneOverlayView: PlatformView {
     private var iconKey: [String: String] = [:]
     /// Where each plane was drawn last frame (view coordinates, top-left origin) for tap hit-testing.
     private(set) var drawnAt: [String: CGPoint] = [:]
-    private var link: CADisplayLink?
     private var frame_ = 0
     private let planesRoot = CALayer()
 
@@ -32,6 +31,14 @@ final class PlaneOverlayView: PlatformView {
         isUserInteractionEnabled = false
         backgroundColor = .clear
         layer.addSublayer(planesRoot)
+    }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { startLink() } else { stopLink() }
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        planesRoot.frame = bounds
     }
     #else
     override init(frame: CGRect) {
@@ -44,6 +51,18 @@ final class PlaneOverlayView: PlatformView {
     }
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }   // clicks go to the map
+    /// A Mac display link belongs to a screen, so it can only start once the view is in a window
+    /// (started earlier, it never fires). Restart it when the window moves to another display.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if model?.debugLog == true { print("FMLOG \(Date().timeIntervalSince1970) OVERLAY window=\(window != nil) id=\(ObjectIdentifier(self).hashValue)") }
+        stopLink()
+        if window != nil { startLink() }
+    }
+    override func layout() {
+        super.layout()
+        planesRoot.frame = bounds
+    }
     #endif
     required init?(coder: NSCoder) { fatalError() }
 
@@ -55,20 +74,36 @@ final class PlaneOverlayView: PlatformView {
         #endif
     }
 
+    #if os(iOS)
+    private var link: CADisplayLink?
     func startLink() {
         guard link == nil else { return }
-        let proxy = LinkProxy(self)
-        #if os(iOS)
-        let l = CADisplayLink(target: proxy, selector: #selector(LinkProxy.tick))
-        #else
-        let l = self.displayLink(target: proxy, selector: #selector(LinkProxy.tick))
-        #endif
+        let l = CADisplayLink(target: LinkProxy(self), selector: #selector(LinkProxy.tick))
         l.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 60, preferred: 60)
         l.add(to: .main, forMode: .common)
         link = l
     }
-
     func stopLink() { link?.invalidate(); link = nil }
+    #else
+    /// Mac: a plain 60 Hz main-run-loop timer. NSView.displayLink only fires while its window is actually on a
+    /// screen that is refreshing, so it stalled in background/occluded windows.
+    private var timer: Timer?
+    func startLink() {
+        guard timer == nil else { return }
+        let proxy = LinkProxy(self)
+        var fired = 0
+        let dbg = model?.debugLog == true
+        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { _ in
+            fired += 1
+            if dbg, fired % 1200 == 1 { print("FMLOG \(Date().timeIntervalSince1970) TICK \(fired) owner=\(proxy.owner != nil)") }
+            proxy.tick()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        if model?.debugLog == true { print("FMLOG \(Date().timeIntervalSince1970) TIMER start id=\(ObjectIdentifier(self).hashValue)") }
+    }
+    func stopLink() { timer?.invalidate(); timer = nil }
+    #endif
 
     private final class LinkProxy: NSObject {
         weak var owner: PlaneOverlayView?
@@ -92,25 +127,25 @@ final class PlaneOverlayView: PlatformView {
         }
     }
 
+    /// Map-point space -> this view, from the map's visible rect (identical on iOS and macOS, no corner
+    /// conversions, so it is immune to AppKit's bottom-left origin).
     private func projection() -> Projection? {
-        guard let map, bounds.width > 10 else { return nil }
-        #if os(iOS)
-        let tl = CGPoint(x: 0, y: 0), br = CGPoint(x: map.bounds.width, y: map.bounds.height)
-        #else
-        let tl = CGPoint(x: 0, y: map.bounds.height), br = CGPoint(x: map.bounds.width, y: 0)
-        #endif
-        let a = MKMapPoint(map.convert(tl, toCoordinateFrom: map)), b = MKMapPoint(map.convert(br, toCoordinateFrom: map))
-        var bx = b.x
-        let worldW = MKMapSize.world.width
-        if bx <= a.x { bx += worldW }
-        guard bx - a.x > 0, b.y - a.y > 0 else { return nil }
-        return Projection(originX: a.x, originY: a.y, sx: Double(map.bounds.width) / (bx - a.x),
-                          sy: Double(map.bounds.height) / (b.y - a.y), worldW: worldW, w: Double(map.bounds.width))
+        guard let map, bounds.width > 10, map.bounds.width > 10 else { return nil }
+        let r = map.visibleMapRect
+        guard r.size.width > 0, r.size.height > 0 else { return nil }
+        return Projection(originX: r.origin.x, originY: r.origin.y,
+                          sx: Double(map.bounds.width) / r.size.width, sy: Double(map.bounds.height) / r.size.height,
+                          worldW: MKMapSize.world.width, w: Double(map.bounds.width))
     }
 
     // MARK: drawing
 
+    private var renderCalls = 0
     func render() {
+        renderCalls += 1
+        if model?.debugLog == true, renderCalls % 600 == 1 {
+            print("FMLOG \(Date().timeIntervalSince1970) RENDER id=\(ObjectIdentifier(self).hashValue) calls=\(renderCalls) model=\(model != nil) map=\(map != nil) bounds=\(bounds.size) mapBounds=\(map?.bounds.size ?? .zero) proj=\(projection() != nil) window=\(window != nil)")
+        }
         guard let model, let proj = projection() else { return }
         let all = model.store.aircraft
         // Thin out frames when the screen is crowded (positions barely move between frames anyway).
@@ -227,6 +262,10 @@ final class PlaneOverlayView: PlatformView {
         }
         CATransaction.commit()
         drawnAt = drawn
+        if model.debugLog, frame_ % 120 == 0 {
+            let first = drawn.first.map { "\($0.value)" } ?? "-"
+            print("FMLOG \(Date().timeIntervalSince1970) DRAW all=\(all.count) onscreen=\(onScreen.count) bounds=\(bounds.size) layerBounds=\(String(describing: (layer as CALayer?)?.bounds.size)) sub=\(planesRoot.sublayers?.count ?? 0) first=\(first) sx=\(proj.sx)")
+        }
     }
 
     #if os(iOS)
