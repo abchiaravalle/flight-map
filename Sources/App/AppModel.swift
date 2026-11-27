@@ -1,0 +1,456 @@
+import Foundation
+import SwiftUI
+import CoreLocation
+import Observation
+import MapKit
+
+enum MapLook: String, Codable, CaseIterable, Identifiable {
+    case dark, light, satellite, system
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .dark: return "Dark"
+        case .light: return "Light"
+        case .satellite: return "Satellite"
+        case .system: return "Match system"
+        }
+    }
+}
+
+struct Settings: Codable, Equatable {
+    var units = Units()
+    var look: MapLook = .dark
+    var showLabels = true
+    var showRadar = false
+    var showAirports = true
+    var showTrail = true
+    var filter = FlightFilter()
+
+    static let key = "settings.v1"
+    static func load() -> Settings {
+        guard let d = UserDefaults.standard.data(forKey: key), let s = try? JSONDecoder().decode(Settings.self, from: d) else { return Settings() }
+        return s
+    }
+    func save() { if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: Self.key) } }
+}
+
+/// Details for the selected plane, loaded on demand and cached.
+struct FlightDetails: Equatable {
+    var route: FlightRoute?
+    var routeChecked = false
+    var routeLooksWrong = false
+    var photo: AircraftPhoto?
+    var photoChecked = false
+    var track: [TrackPoint] = []
+    var trackChecked = false
+}
+
+struct SearchResults: Equatable {
+    var live: [Aircraft] = []          // planes already on the map
+    var worldwide: [Aircraft] = []     // from a worldwide lookup
+    var airports: [Airport] = []
+    var airlines: [Catalog.Airline] = []
+    var lookingUp = false
+    var isEmpty: Bool { live.isEmpty && worldwide.isEmpty && airports.isEmpty && airlines.isEmpty }
+}
+
+/// Status line under the search bar.
+struct FeedStatus: Equatable {
+    var lastUpdate: Date?
+    var activeFeed: FeedSource?
+    var problem: String?
+    var partial = false               // zoomed out further than live circles cover
+}
+
+@MainActor @Observable
+final class AppModel {
+    static let shared = AppModel()
+
+    // Data
+    private(set) var store = FlightStore()
+    @ObservationIgnored private(set) var planner = FeedPlanner()
+    @ObservationIgnored let client: FeedClient
+    let catalog = Catalog.bundled()
+    @ObservationIgnored private(set) var corrections: [String: Motion.Correction] = [:]
+    /// Positions we've seen this session per plane (extends the published path, or stands in when there is none).
+    @ObservationIgnored private(set) var breadcrumbs: [String: [TrackPoint]] = [:]
+
+    // View state
+    var settings = Settings.load() { didSet { if settings != oldValue { settings.save(); filterVersion += 1 } } }
+    var visibleBox = GeoBox(center: Geo.Point(lat: 39, lon: -96), latSpan: 30, lonSpan: 50)
+    var selectedHex: String? { didSet { if selectedHex != oldValue { selectionChanged() } } }
+    var selectedAirport: Airport?
+    var details: [String: FlightDetails] = [:]
+    var weather: [String: AirportWeather] = [:]
+    var status = FeedStatus()
+    var following = false
+    var searchText = "" { didSet { if searchText != oldValue { searchChanged() } } }
+    var search = SearchResults()
+    var showingFilters = false
+    var showingSettings = false
+    var showingOverhead = false
+    var showingSearch = false
+    /// The map listens to these.
+    var centerRequest: CenterRequest?
+    var filterVersion = 0
+    var userLocation: CLLocationCoordinate2D?
+
+    struct CenterRequest: Equatable {
+        var id = UUID()
+        var center: CLLocationCoordinate2D
+        var spanDeg: Double?
+        static func == (a: Self, b: Self) -> Bool { a.id == b.id }
+    }
+
+    // Modes
+    let sampleMode: Bool
+    let uiTest: Bool
+    @ObservationIgnored private var loop: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored var requestLog: [FeedSource: Int] = [:]
+    @ObservationIgnored var errorLog: [String] = []
+    @ObservationIgnored private var cellPayload: [String: Int] = [:]
+
+    init() {
+        let d = UserDefaults.standard
+        sampleMode = d.bool(forKey: "sample")
+        uiTest = d.bool(forKey: "uiTest")
+        let base = d.string(forKey: "feedBase").flatMap(URL.init(string:))
+        client = FeedClient(overrideBase: base)
+        if sampleMode { settings = Settings() }
+        if let saved = d.string(forKey: "lastView"), !sampleMode {
+            let p = saved.split(separator: ",").compactMap { Double($0) }
+            if p.count == 3 { visibleBox = GeoBox(center: Geo.Point(lat: p[0], lon: p[1]), latSpan: p[2], lonSpan: p[2]) }
+        }
+    }
+
+    var selected: Aircraft? { selectedHex.flatMap { store.aircraft[$0] } }
+    var selectedDetails: FlightDetails? { selectedHex.flatMap { details[$0] } }
+
+    var visibleCount: Int {
+        let b = visibleBox
+        return store.aircraft.values.reduce(0) { $0 + (b.contains(Geo.Point(lat: $1.lat, lon: $1.lon)) && settings.filter.allows($1) ? 1 : 0) }
+    }
+
+    // MARK: lifecycle
+
+    func start() {
+        guard loop == nil else { return }
+        if sampleMode { loadSample(); return }
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.tick()
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+    }
+
+    func stop() { loop?.cancel(); loop = nil }
+
+    func viewChanged(_ box: GeoBox) {
+        visibleBox = box
+        if !sampleMode {
+            UserDefaults.standard.set(String(format: "%.4f,%.4f,%.3f", box.center.lat, box.center.lon, max(box.latSpan, 0.05)), forKey: "lastView")
+        }
+    }
+
+    // MARK: fetching
+
+    private func tick() async {
+        let now = Date()
+        let box = visibleBox.padded(0.08)
+        let (cells, complete) = Coverage.cells(for: box, limit: 40)
+        status.partial = !complete
+        planner.prune(now: now)
+        // Refresh cells less often when their replies are big (keeps phone data use reasonable).
+        let ready = cells.filter { c in
+            let kb = Double(cellPayload[c.key] ?? 0) / 1024
+            let minGap = 2.5 + min(6, kb / 60)
+            return now.timeIntervalSince(planner.lastFetched[c.key] ?? .distantPast) >= minGap
+        }
+        guard let req = planner.next(cells: ready, now: now) else {
+            store.prune(now: now)
+            return
+        }
+        planner.willSend(req, now: now)
+        guard case .cell(let cell, let feed) = req else { return }
+        requestLog[feed, default: 0] += 1
+        do {
+            let resp = try await client.get(FeedClient.url(for: req))
+            let fetched = Date()
+            if feed == .adsblol, let r = resp.headers["x-ratelimit-remaining"].flatMap({ Int($0.split(separator: ",").first ?? "") }) {
+                planner.lolRemaining = r
+            }
+            let result = try FeedDecoder.readsb(resp.data, feed: feed, fetchedAt: fetched)
+            planner.succeeded(feed)
+            cellPayload[cell.key] = resp.data.count
+            apply(result.aircraft, coverage: .circle(cell), at: fetched)
+            status.lastUpdate = fetched
+            status.activeFeed = feed
+            status.problem = nil
+        } catch {
+            let http = error as? FeedClient.HTTPError
+            planner.failed(feed, status: http?.status, retryAfter: http?.retryAfter, now: Date())
+            errorLog.append("\(Date()) \(feed.name): \(error.localizedDescription)")
+            if errorLog.count > 50 { errorLog.removeFirst(errorLog.count - 50) }
+            if status.lastUpdate.map({ Date().timeIntervalSince($0) > 15 }) ?? true {
+                status.problem = (error as? URLError)?.code == .notConnectedToInternet
+                    ? "You're offline." : "\(feed.name) isn't answering. Trying the backup."
+            }
+        }
+    }
+
+    private func apply(_ batch: [Aircraft], coverage: FlightStore.Coverage?, at t: Date) {
+        // Remember where each plane is drawn right now, so a fresh fix glides in instead of jumping.
+        var shown: [String: Geo.Point] = [:]
+        for a in batch { if let old = store.aircraft[a.hex] { shown[a.hex] = displayPosition(old, at: t) } }
+        let r = store.merge(batch, coverage: coverage, now: t)
+        for hex in r.moved {
+            guard let new = store.aircraft[hex], let was = shown[hex] else { continue }
+            corrections[hex] = Motion.Correction.between(shown: was, newPrediction: Motion.predicted(new, at: t), at: t)
+            var crumbs = breadcrumbs[hex] ?? []
+            if crumbs.last.map({ new.positionTime.timeIntervalSince($0.time) > 8 }) ?? true {
+                crumbs.append(TrackPoint(time: new.positionTime, lat: new.lat, lon: new.lon, altitudeFt: new.altitudeFt, onGround: new.onGround))
+                if crumbs.count > 900 { crumbs.removeFirst(crumbs.count - 900) }
+                breadcrumbs[hex] = crumbs
+            }
+        }
+        store.keepOnly(near: visibleBox, now: t, pinned: selectedHex)
+        if corrections.count > store.count * 2 + 50 { corrections = corrections.filter { store.aircraft[$0.key] != nil } }
+        if breadcrumbs.count > 3000 { breadcrumbs = breadcrumbs.filter { store.aircraft[$0.key] != nil } }
+        if following, let s = selected { centerRequest = CenterRequest(center: Motion.predicted(s, at: t).coordinate, spanDeg: nil) }
+    }
+
+    /// Where to draw a plane at time t (dead reckoning + glide correction).
+    func displayPosition(_ a: Aircraft, at t: Date) -> Geo.Point {
+        let p = Motion.predicted(a, at: t)
+        return corrections[a.hex]?.apply(to: p, at: t) ?? p
+    }
+
+    // MARK: selection + details
+
+    func select(_ hex: String?, center: Bool = false) {
+        selectedAirport = nil
+        selectedHex = hex
+        if center, let a = selected { centerRequest = CenterRequest(center: a.coordinate, spanDeg: nil) }
+    }
+
+    func selectAirport(_ a: Airport?) {
+        selectedHex = nil
+        selectedAirport = a
+        if let a { loadWeather(a) }
+    }
+
+    private func selectionChanged() {
+        following = false
+        guard let hex = selectedHex, let a = store.aircraft[hex] else { return }
+        if details[hex] == nil { details[hex] = FlightDetails() }
+        if sampleMode { loadSampleDetails(hex); return }
+        let cs = a.callsign
+        Task { await loadRoute(hex: hex, callsign: cs) }
+        Task { await loadPhoto(hex: hex, registration: a.registration) }
+        Task { await loadTrack(hex: hex) }
+    }
+
+    private func loadRoute(hex: String, callsign: String?) async {
+        guard let cs = callsign, cs.count >= 3, details[hex]?.routeChecked == false else { details[hex]?.routeChecked = true; return }
+        let r = try? await client.get(FeedClient.routeURL(cs))
+        let route = r.flatMap { $0.status == 200 ? DetailDecoder.route($0.data) : nil }
+        details[hex]?.route = route
+        details[hex]?.routeChecked = true
+        details[hex]?.routeLooksWrong = route.map { !routeFits($0, hex: hex) } ?? false
+    }
+
+    /// Callsign routes are published schedules; some callsigns get reused. If the plane is far off the
+    /// origin -> destination line, don't show that route as fact.
+    func routeFits(_ r: FlightRoute, hex: String) -> Bool {
+        guard let a = store.aircraft[hex], let o = r.origin, let d = r.destination else { return true }
+        let p = Geo.Point(lat: a.lat, lon: a.lon)
+        let op = Geo.Point(lat: o.lat, lon: o.lon), dp = Geo.Point(lat: d.lat, lon: d.lon)
+        let total = Geo.distanceNM(op, dp)
+        let off = Geo.trackOffsets(of: p, from: op, to: dp)
+        return abs(off.cross) < max(150, total * 0.25) && off.along > -150 && off.along < total + 150
+    }
+
+    private func loadPhoto(hex: String, registration: String?) async {
+        let r = try? await client.get(FeedClient.photoURL(hex))
+        var photo = r.flatMap { $0.status == 200 ? DetailDecoder.photo($0.data) : nil }
+        if photo == nil, let reg = registration, let u = URL(string: "https://api.planespotters.net/pub/photos/reg/\(reg)") {
+            photo = (try? await client.get(u)).flatMap { $0.status == 200 ? DetailDecoder.photo($0.data) : nil }
+        }
+        details[hex]?.photo = photo
+        details[hex]?.photoChecked = true
+    }
+
+    /// Flight path so far from adsb.lol (one request per tapped plane, from the share of the daily budget the map
+    /// never touches). If the budget is spent, the trail still grows from what this app has seen.
+    private func loadTrack(hex: String) async {
+        guard planner.lolOneOffAllowed(now: Date()) else { details[hex]?.trackChecked = true; return }
+        planner.countLol(Date())
+        requestLog[.adsblol, default: 0] += 1
+        let r = try? await client.get(FeedClient.traceURL(hex))
+        if let rem = r?.headers["x-ratelimit-remaining"].flatMap({ Int($0.split(separator: ",").first ?? "") }) { planner.lolRemaining = rem }
+        details[hex]?.track = r.map { $0.status == 200 ? DetailDecoder.trace($0.data) : [] } ?? []
+        details[hex]?.trackChecked = true
+    }
+
+    /// The trail to draw: adsb.lol's path for this flight, then what we've seen since, ending at the plane.
+    func trail(for hex: String) -> [TrackPoint] {
+        var pts = details[hex]?.track ?? []
+        let last = pts.last?.time ?? .distantPast
+        pts += (breadcrumbs[hex] ?? []).filter { $0.time > last }
+        return pts
+    }
+
+    func loadWeather(_ a: Airport) {
+        guard !sampleMode, weather[a.icao] == nil || Date().timeIntervalSince(weather[a.icao]?.observed ?? .distantPast) > 1800 else { return }
+        Task {
+            if let r = try? await client.get(FeedClient.metarURL(a.icao)), let w = DetailDecoder.metar(r.data, icao: a.icao) {
+                weather[a.icao] = w
+            }
+        }
+    }
+
+    /// Planes near an airport right now (on the ground there, and in the air within 30 NM).
+    func traffic(near a: Airport) -> (ground: [Aircraft], air: [Aircraft]) {
+        let p = Geo.Point(lat: a.lat, lon: a.lon)
+        var g: [Aircraft] = [], air: [Aircraft] = []
+        for x in store.aircraft.values {
+            let d = Geo.distanceNM(p, Geo.Point(lat: x.lat, lon: x.lon))
+            if x.onGround, d < 3 { g.append(x) } else if !x.onGround, d < 30 { air.append(x) }
+        }
+        return (g.sorted { $0.title < $1.title }, air.sorted { ($0.altitudeFt ?? 0) < ($1.altitudeFt ?? 0) })
+    }
+
+    /// Planes nearest you (or the map's center when location is off), closest first.
+    func overhead(limit: Int = 40) -> (from: Geo.Point, usingLocation: Bool, list: [(Aircraft, Double, Double)]) {
+        let origin = userLocation.map { Geo.Point(lat: $0.latitude, lon: $0.longitude) } ?? visibleBox.center
+        let now = Date()
+        let list = store.aircraft.values.filter { !$0.onGround && settings.filter.allows($0) }.map { a -> (Aircraft, Double, Double) in
+            let p = displayPosition(a, at: now)
+            return (a, Geo.distanceNM(origin, p), Geo.bearing(origin, p))
+        }.sorted { $0.1 < $1.1 }.prefix(limit)
+        return (origin, userLocation != nil, Array(list))
+    }
+
+    // MARK: search
+
+    private func searchChanged() {
+        searchTask?.cancel()
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.count >= 2 else { search = SearchResults(); return }
+        let up = q.uppercased().replacingOccurrences(of: " ", with: "")
+        let cs = catalog.callsign(fromFlightNumber: up)
+        var r = SearchResults()
+        r.live = store.aircraft.values.filter { a in
+            [a.callsign, a.registration, a.typeCode, a.hex.uppercased(), a.squawk].contains { s in
+                guard let s = s?.uppercased() else { return false }
+                return s.hasPrefix(up) || (cs != nil && s == cs)
+            }
+        }.sorted { $0.title < $1.title }.prefix(8).map { $0 }
+        r.airports = catalog.searchAirports(q, near: visibleBox.center, limit: 6)
+        r.airlines = catalog.searchAirlines(q, limit: 3)
+        search = r
+        guard !sampleMode else { return }
+        let intents = SearchIntent.parse(q, catalog: catalog).filter { if case .text = $0 { return false }; return true }
+        guard !intents.isEmpty else { return }
+        search.lookingUp = true
+        searchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(550))
+            guard let self, !Task.isCancelled else { return }
+            var found: [String: Aircraft] = [:]
+            for intent in intents.prefix(3) {
+                guard let u = FeedClient.searchURL(intent) else { continue }
+                // Share adsb.fi's 1-per-second limit with the map.
+                while !self.planner.available(.adsbfi, now: Date()) {
+                    try? await Task.sleep(for: .milliseconds(150))
+                    if Task.isCancelled { return }
+                }
+                self.planner.lastRequest[.adsbfi] = Date()
+                self.requestLog[.adsbfi, default: 0] += 1
+                if let resp = try? await self.client.get(u), let res = try? FeedDecoder.readsb(resp.data, feed: .adsbfi) {
+                    for a in res.aircraft { found[a.hex] = a }
+                }
+                if Task.isCancelled { return }
+            }
+            let liveHexes = Set(self.search.live.map(\.hex))
+            self.search.worldwide = found.values.filter { !liveHexes.contains($0.hex) }.sorted { $0.title < $1.title }
+            self.search.lookingUp = false
+        }
+    }
+
+    /// Jump to a plane found by a worldwide search.
+    func open(_ a: Aircraft) {
+        store.merge([a], coverage: nil, now: Date())
+        centerRequest = CenterRequest(center: a.coordinate, spanDeg: 3)
+        select(a.hex)
+        showingSearch = false
+        searchText = ""
+    }
+
+    func open(_ airport: Airport) {
+        centerRequest = CenterRequest(center: CLLocationCoordinate2D(latitude: airport.lat, longitude: airport.lon), spanDeg: 0.5)
+        selectAirport(airport)
+        showingSearch = false
+        searchText = ""
+    }
+
+    func filterTo(_ airline: Catalog.Airline) {
+        settings.filter.airlineICAO = airline.icao
+        showingSearch = false
+        searchText = ""
+    }
+
+    // MARK: sample mode (offline, for tests and screenshots)
+
+    private func loadSample() {
+        guard let u = Bundle.main.url(forResource: "sample_planes", withExtension: "json"),
+              let d = try? Data(contentsOf: u), var res = try? FeedDecoder.readsb(d, feed: .sample, fetchedAt: Date()) else { return }
+        let c = Geo.Point(lat: 34.2, lon: -84.6)
+        if UserDefaults.standard.bool(forKey: "sampleCompass") {
+            for (i, trk) in [0.0, 90, 180, 270].enumerated() {
+                let p = Geo.destination(c, bearingDeg: trk, distanceNM: 20)
+                res.aircraft.append(Aircraft(hex: "c0000\(i)", callsign: "TEST\(Int(trk))", typeCode: "B738", category: "A3",
+                                             lat: p.lat, lon: p.lon, altitudeFt: 30000, groundSpeedKt: 1, trackDeg: trk, feed: .sample))
+            }
+        }
+        store.merge(res.aircraft, coverage: nil, now: Date())
+        status.lastUpdate = Date(); status.activeFeed = .sample
+        // Keep the sample alive: re-stamp positions forward every few seconds so nothing ages out.
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard let self else { return }
+                let now = Date()
+                let moved = self.store.aircraft.values.map { a -> Aircraft in
+                    var b = a; let p = Motion.predicted(a, at: now); b.lat = p.lat; b.lon = p.lon; b.positionTime = now; return b
+                }
+                self.store.merge(moved, coverage: nil, now: now)
+                self.status.lastUpdate = now
+            }
+        }
+        if let pick = UserDefaults.standard.string(forKey: "select") {
+            if let a = store.aircraft.values.first(where: { $0.callsign == pick || $0.hex == pick }) { select(a.hex) }
+        }
+    }
+
+    private func loadSampleDetails(_ hex: String) {
+        guard let a = store.aircraft[hex] else { return }
+        var d = FlightDetails(routeChecked: true, photoChecked: true, trackChecked: true)
+        if let u = Bundle.main.url(forResource: "sample_route", withExtension: "json"), let data = try? Data(contentsOf: u),
+           let r = DetailDecoder.route(data), r.callsign == a.callsign {
+            d.route = r
+        }
+        // A made-up departure path: a straight line back along the track.
+        if let trk = a.trackDeg, let gs = a.groundSpeedKt {
+            let start = Date().addingTimeInterval(-1800)
+            d.track = (0..<30).map { i in
+                let back = Double(30 - i) * gs / 60
+                let p = Geo.destination(Geo.Point(lat: a.lat, lon: a.lon), bearingDeg: trk + 180, distanceNM: back)
+                return TrackPoint(time: start.addingTimeInterval(Double(i) * 60), lat: p.lat, lon: p.lon,
+                                  altitudeFt: min(a.altitudeFt ?? 0, 2000 + i * 1500), onGround: false)
+            }
+        }
+        details[hex] = d
+    }
+}

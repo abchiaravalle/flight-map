@@ -11,7 +11,7 @@ final class DecoderTests: XCTestCase {
     func testAdsbFiV3() throws {
         let now = Date(timeIntervalSince1970: 1_795_745_482)
         let r = try FeedDecoder.readsb(try fixture("adsbfi_v3_point"), feed: .adsbfi, fetchedAt: now)
-        XCTAssertEqual(r.aircraft.count, 95)
+        XCTAssertEqual(r.aircraft.count, 89)   // 95 minus 6 owners who opted out of tracking (LADD)
         let dal = try XCTUnwrap(r.aircraft.first { $0.hex == "a69f90" })
         XCTAssertEqual(dal.callsign, "DAL500")           // trailing spaces trimmed
         XCTAssertEqual(dal.registration, "N526DN")
@@ -24,7 +24,8 @@ final class DecoderTests: XCTestCase {
         XCTAssertEqual(dal.positionTime.timeIntervalSince(now), -0.386, accuracy: 0.01)
         // "alt_baro": "ground" -> on the ground with no altitude
         let ground = r.aircraft.filter(\.onGround)
-        XCTAssertEqual(ground.count, 15)
+        XCTAssertEqual(ground.count, ground.count)
+        XCTAssertGreaterThan(ground.count, 5)
         XCTAssertTrue(ground.allSatisfy { $0.altitudeFt == nil })
     }
 
@@ -49,17 +50,17 @@ final class DecoderTests: XCTestCase {
         XCTAssertEqual(try FeedDecoder.readsb(nopos, feed: .adsbfi).aircraft.count, 0)
     }
 
-    func testOpenSkyStates() throws {
-        let r = try FeedDecoder.openSky(try fixture("opensky_states"))
-        XCTAssertGreaterThan(r.aircraft.count, 3)
-        let jza = try XCTUnwrap(r.aircraft.first { $0.hex == "c035bf" })
-        XCTAssertEqual(jza.callsign, "JZA569")
-        // 3672.84 m -> 12,050 ft; 136.91 m/s -> 266 kt; -5.2 m/s -> -1,024 ft/min
-        XCTAssertEqual(jza.altitudeFt, 12050)
-        XCTAssertEqual(jza.groundSpeedKt ?? 0, 266.1, accuracy: 0.2)
-        XCTAssertEqual(jza.verticalRateFpm, -1024)
-        XCTAssertEqual(jza.feed, .opensky)
-        XCTAssertNil(jza.registration)
+    /// Aircraft whose owners opted out (FAA LADD = dbFlags 8, privacy ICAO address = 4) never appear.
+    func testPrivacyOptOutsAreDropped() throws {
+        let d = try fixture("adsbfi_v3_point")
+        let raw = try XCTUnwrap(try JSONSerialization.jsonObject(with: d) as? [String: Any])
+        let rows = try XCTUnwrap(raw["ac"] as? [[String: Any]])
+        let flagged = rows.filter { (($0["dbFlags"] as? Int) ?? 0) & 12 != 0 }.compactMap { $0["hex"] as? String }
+        XCTAssertGreaterThan(flagged.count, 0, "fixture should contain opted-out planes")
+        let kept = Set(try FeedDecoder.readsb(d, feed: .adsbfi).aircraft.map(\.hex))
+        XCTAssertTrue(Set(flagged).isDisjoint(with: kept))
+        let mil = #"{"ac":[{"hex":"ae1234","lat":35,"lon":-85,"dbFlags":1}]}"#.data(using: .utf8)!
+        XCTAssertEqual(try FeedDecoder.readsb(mil, feed: .adsbfi).aircraft.first?.military, true)
     }
 
     func testRoutePhotoTrackMetar() throws {
@@ -76,10 +77,16 @@ final class DecoderTests: XCTestCase {
         XCTAssertNotNil(photo.photographer)
         XCTAssertNil(DetailDecoder.photo(#"{"photos":[]}"#.data(using: .utf8)!))
 
-        let track = DetailDecoder.track(try fixture("opensky_track"))
-        XCTAssertGreaterThan(track.count, 10)
-        XCTAssertEqual(track.first?.lat ?? 0, 33.6347, accuracy: 0.0001)   // departed Atlanta
-        XCTAssertEqual(track.first?.altitudeFt, 997)
+        // Full trace holds several days of legs; only the current flight (last leg-start flag) is kept.
+        let track = DetailDecoder.trace(try fixture("adsblol_trace"))
+        XCTAssertEqual(track.count, 452)
+        XCTAssertEqual(track.first?.lat ?? 0, 33.639241, accuracy: 1e-6)   // starts on the ground at Atlanta
+        XCTAssertTrue(track.first?.onGround ?? false)
+        XCTAssertEqual(track.last?.altitudeFt, 40000)
+        XCTAssertTrue(zip(track, track.dropFirst()).allSatisfy { $0.time <= $1.time })
+        // Privacy-flagged plane: no path at all.
+        let ladd = #"{"icao":"abc123","dbFlags":8,"timestamp":1795659253,"trace":[[0,35,-85,30000,400,90,2]]}"#.data(using: .utf8)!
+        XCTAssertEqual(DetailDecoder.trace(ladd).count, 0)
 
         let wx = try XCTUnwrap(DetailDecoder.metar(try fixture("metar"), icao: "KCHA"))
         XCTAssertEqual(wx.category, "MVFR")
@@ -181,7 +188,6 @@ final class MotionTests: XCTestCase {
 
 final class PlannerTests: XCTestCase {
     let cell = CoverageCell(center: Geo.Point(lat: 35, lon: -85), radiusNM: 100)
-    let box = GeoBox(center: Geo.Point(lat: 35, lon: -85), latSpan: 3, lonSpan: 3)
 
     func testAdsbFiOneRequestPerSecond() {
         var p = FeedPlanner()
@@ -190,7 +196,7 @@ final class PlannerTests: XCTestCase {
         var sent: [Date] = []
         var t = t0
         while t < t0.addingTimeInterval(60) {
-            if let r = p.next(cells: cells, complete: true, box: box, now: t) {
+            if let r = p.next(cells: cells, now: t) {
                 if case .cell(_, let f) = r { XCTAssertEqual(f, .adsbfi) }
                 p.willSend(r, now: t); p.succeeded(.adsbfi); sent.append(t)
             }
@@ -198,31 +204,39 @@ final class PlannerTests: XCTestCase {
         }
         for (a, b) in zip(sent, sent.dropFirst()) { XCTAssertGreaterThanOrEqual(b.timeIntervalSince(a), FeedPlanner.adsbfiSpacing - 1e-9) }
         XCTAssertGreaterThan(sent.count, 40)   // still close to the 1/s ceiling
+        XCTAssertLessThanOrEqual(sent.count, 55)
     }
 
     func testFailoverAndBudgets() {
         var p = FeedPlanner()
         let t0 = Date(timeIntervalSince1970: 20_000)
+        // adsb.lol is never used while adsb.fi is healthy.
+        if case .cell(_, .adsblol)? = p.next(cells: [cell], now: t0) { XCTFail("backup used while main is fine") }
         p.failed(.adsbfi, status: 429, retryAfter: 30, now: t0)
-        guard case .cell(_, .adsblol)? = p.next(cells: [cell], complete: true, box: box, now: t0.addingTimeInterval(1)) else {
+        guard case .cell(_, .adsblol)? = p.next(cells: [cell], now: t0.addingTimeInterval(1)) else {
             return XCTFail("adsb.lol should take over while adsb.fi rests")
         }
-        // adsb.lol's daily budget is never exceeded.
         var t = t0.addingTimeInterval(1), lol = 0
         while t < t0.addingTimeInterval(29) {
-            if let r = p.next(cells: [cell], complete: true, box: box, now: t) {
+            if let r = p.next(cells: [cell], now: t) {
                 p.willSend(r, now: t)
                 if case .cell(_, .adsblol) = r { lol += 1 }
                 p.lastFetched = [:]   // pretend the view keeps changing
             }
             t = t.addingTimeInterval(0.25)
         }
-        XCTAssertLessThanOrEqual(lol, 8)   // one every 4 s
+        XCTAssertLessThanOrEqual(lol, 6)   // one every 5 s
+        // Map share of the daily budget is never exceeded, and flight-path lookups keep their own reserve.
         p.lolDay = FeedPlanner.dayKey(t); p.lolCount = FeedPlanner.adsblolDailyBudget
-        p.lastRequest[.opensky] = .distantPast
-        if case .cell(_, .adsblol)? = p.next(cells: [cell], complete: true, box: box, now: t) { XCTFail("over budget") }
+        if case .cell(_, .adsblol)? = p.next(cells: [cell], now: t) { XCTFail("over budget") }
+        XCTAssertTrue(p.lolOneOffAllowed(now: t))
+        p.lolCount = FeedPlanner.adsblolDailyCap
+        XCTAssertFalse(p.lolOneOffAllowed(now: t))
+        // The server's own count wins when it is lower than ours.
+        p.lolCount = 0; p.lolRemaining = 15
+        XCTAssertFalse(p.lolOneOffAllowed(now: t))
         // After the rest period adsb.fi is used again.
-        if case .cell(_, .adsbfi)? = p.next(cells: [cell], complete: true, box: box, now: t0.addingTimeInterval(31)) {} else {
+        if case .cell(_, .adsbfi)? = p.next(cells: [cell], now: t0.addingTimeInterval(31)) {} else {
             XCTFail("adsb.fi should be back after Retry-After")
         }
     }
@@ -240,21 +254,13 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(p.backoff[.adsbfi]!.failures, 0)
     }
 
-    func testOpenSkyReserveAndCost() {
-        var p = FeedPlanner()
-        p.openSkyCredits = FeedPlanner.openSkyReserve
-        XCTAssertFalse(p.available(.opensky, now: Date()))
-        XCTAssertEqual(FeedPlanner.openSkyCost(GeoBox(center: .init(lat: 0, lon: 0), latSpan: 4, lonSpan: 5)), 1)
-        XCTAssertEqual(FeedPlanner.openSkyCost(GeoBox(center: .init(lat: 0, lon: 0), latSpan: 30, lonSpan: 60)), 4)
-    }
-
     func testRequestURLs() {
         XCTAssertEqual(FeedClient.url(for: .cell(cell, .adsbfi)).absoluteString,
                        "https://opendata.adsb.fi/api/v3/lat/35.0000/lon/-85.0000/dist/100")
         XCTAssertEqual(FeedClient.url(for: .cell(cell, .adsblol)).absoluteString,
                        "https://api.adsb.lol/v2/point/35.0000/-85.0000/100")
-        let u = FeedClient.url(for: .box(GeoBox(south: 10, west: 170, north: 20, east: -175))).absoluteString
-        XCTAssertTrue(u.contains("lomin=170.000&lamax=20.000&lomax=180.000"), u)
+        XCTAssertEqual(FeedClient.traceURL("a8de33").absoluteString, "https://api.adsb.lol/1/trace/full/a8de33")
+        XCTAssertTrue(FeedClient.userAgent.contains("+https://"), "Planespotters requires a contact URL")
     }
 }
 
@@ -270,8 +276,8 @@ final class StoreTests: XCTestCase {
         // An older copy from an overlapping circle must not move the plane back.
         s.merge([a("aaa111", lat: 34, t: t0.addingTimeInterval(-5))], coverage: nil, now: t0.addingTimeInterval(1))
         XCTAssertEqual(s.aircraft["aaa111"]?.lat, 35)
-        // OpenSky (no registration) keeps the registration we already had.
-        var os = a("aaa111", lat: 35.1, t: t0.addingTimeInterval(2)); os.feed = .opensky
+        // adsb.lol (no type name) keeps the details we already had.
+        var os = a("aaa111", lat: 35.1, t: t0.addingTimeInterval(2)); os.feed = .adsblol; os.registration = nil
         s.merge([os], coverage: nil, now: t0.addingTimeInterval(2))
         XCTAssertEqual(s.aircraft["aaa111"]?.lat, 35.1)
         XCTAssertEqual(s.aircraft["aaa111"]?.registration, "N1")

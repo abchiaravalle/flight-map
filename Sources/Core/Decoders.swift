@@ -35,11 +35,14 @@ public enum FeedDecoder {
                   let lat = num(r["lat"]) ?? num((r["lastPosition"] as? [String: Any])?["lat"]),
                   let lon = num(r["lon"]) ?? num((r["lastPosition"] as? [String: Any])?["lon"]),
                   abs(lat) <= 90, abs(lon) <= 180 else { continue }
+            // Owners who opted out through the FAA's privacy programs (LADD = "limit aircraft data displayed",
+            // PIA = privacy ICAO address) are left out entirely, the same as FlightRadar24 and FlightAware do.
+            let flags = int(r["dbFlags"]) ?? 0
+            if flags & (8 | 4) != 0 { continue }
             let seenPos = num(r["seen_pos"]) ?? num((r["lastPosition"] as? [String: Any])?["seen_pos"]) ?? num(r["seen"]) ?? 0
             var onGround = false
             var alt: Int?
             if let s = r["alt_baro"] as? String { onGround = (s == "ground") } else { alt = int(r["alt_baro"]) }
-            let flags = int(r["dbFlags"]) ?? 0
             let callsign = clean(r["flight"] as? String)
             let ac = Aircraft(
                 hex: hex,
@@ -68,46 +71,6 @@ public enum FeedDecoder {
             out.append(ac)
         }
         return Result(aircraft: out, serverTime: serverTime)
-    }
-
-    // MARK: OpenSky /states/all
-
-    /// OpenSky's emitter categories (extended=1) mapped to the ADS-B letters readsb uses.
-    static let openSkyCategory: [Int: String] = [2: "A1", 3: "A2", 4: "A3", 5: "A4", 6: "A5", 7: "A6", 8: "A7",
-                                                 9: "B1", 10: "B2", 11: "B3", 12: "B4", 14: "B6", 15: "B7",
-                                                 16: "C1", 17: "C2", 18: "C3", 19: "C4", 20: "C5"]
-
-    public static func openSky(_ data: Data, fetchedAt: Date = Date()) throws -> Result {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw DecodeError.notJSON }
-        let time = num(obj["time"]).map { Date(timeIntervalSince1970: $0) }
-        guard let states = obj["states"] as? [[Any]] else { return Result(aircraft: [], serverTime: time) }
-        let ref = time ?? fetchedAt
-        var out: [Aircraft] = []
-        for s in states where s.count >= 17 {
-            guard let hex = (s[0] as? String)?.lowercased(), let lon = num(s[5]), let lat = num(s[6]) else { continue }
-            let posTime = num(s[3]).map { Date(timeIntervalSince1970: $0) } ?? ref
-            // Shift the server's clock onto ours so "age" stays right even if the phone clock is off.
-            let age = max(0, ref.timeIntervalSince(posTime))
-            let source: PositionSource
-            switch int(s[16]) ?? 0 { case 0: source = .adsb; case 2: source = .mlat; default: source = .other }
-            let cat = s.count > 17 ? int(s[17]).flatMap { openSkyCategory[$0] } : nil
-            out.append(Aircraft(
-                hex: hex,
-                callsign: clean(s[1] as? String),
-                category: cat,
-                lat: lat, lon: lon,
-                altitudeFt: num(s[7]).map { Int(($0 * 3.28084).rounded()) },
-                geoAltitudeFt: num(s[13]).map { Int(($0 * 3.28084).rounded()) },
-                onGround: (s[8] as? Bool) ?? false,
-                groundSpeedKt: num(s[9]).map { $0 * 1.943844 },
-                trackDeg: num(s[10]),
-                verticalRateFpm: num(s[11]).map { Int(($0 * 196.8504).rounded()) },
-                squawk: clean(s[14] as? String),
-                positionSource: source,
-                feed: .opensky,
-                positionTime: fetchedAt.addingTimeInterval(-min(age, 600))))
-        }
-        return Result(aircraft: out, serverTime: time)
     }
 
     // MARK: helpers
@@ -227,17 +190,27 @@ public enum DetailDecoder {
                              link: (first["link"] as? String).flatMap(URL.init(string:)))
     }
 
-    /// opensky-network.org/api/tracks/all?icao24=<hex>&time=0 (path rows: time, lat, lon, baro alt m, track, ground)
-    public static func track(_ data: Data) -> [TrackPoint] {
+    /// api.adsb.lol/1/trace/full/<hex> (readsb trace): rows are [secondsAfterTimestamp, lat, lon, alt ft | "ground",
+    /// gs, track, flags, ...]. flags & 2 marks the start of a new flight leg, so only the CURRENT flight is kept.
+    /// Planes flagged for privacy (dbFlags LADD/PIA) return no points.
+    public static func trace(_ data: Data) -> [TrackPoint] {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let path = obj["path"] as? [[Any]] else { return [] }
-        return path.compactMap { p in
-            guard p.count >= 6, let t = FeedDecoder.num(p[0]), let lat = FeedDecoder.num(p[1]),
-                  let lon = FeedDecoder.num(p[2]) else { return nil }
-            return TrackPoint(time: Date(timeIntervalSince1970: t), lat: lat, lon: lon,
-                              altitudeFt: FeedDecoder.num(p[3]).map { Int(($0 * 3.28084).rounded()) },
-                              onGround: (p[5] as? Bool) ?? false)
+              let base = FeedDecoder.num(obj["timestamp"]),
+              let rows = obj["trace"] as? [[Any]] else { return [] }
+        if let f = FeedDecoder.int(obj["dbFlags"]), f & (8 | 4) != 0 { return [] }
+        var start = 0
+        for (i, r) in rows.enumerated() where r.count > 6 {
+            if let f = FeedDecoder.int(r[6]), f & 2 != 0 { start = i }
         }
+        var out: [TrackPoint] = []
+        out.reserveCapacity(rows.count - start)
+        for r in rows[start...] where r.count >= 6 {
+            guard let dt = FeedDecoder.num(r[0]), let lat = FeedDecoder.num(r[1]), let lon = FeedDecoder.num(r[2]) else { continue }
+            let ground = (r[3] as? String) == "ground"
+            out.append(TrackPoint(time: Date(timeIntervalSince1970: base + dt), lat: lat, lon: lon,
+                                  altitudeFt: ground ? nil : FeedDecoder.int(r[3]), onGround: ground))
+        }
+        return out
     }
 
     /// aviationweather.gov/api/data/metar?ids=<icao>&format=json

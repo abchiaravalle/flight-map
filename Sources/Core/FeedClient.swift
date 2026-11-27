@@ -1,9 +1,10 @@
 import Foundation
 
-/// Every network call the app makes. No accounts, no keys, no trackers: each call goes straight from the device to
-/// a public service. The User-Agent names the app and its public repo so the services know who is calling.
+/// Every network call the app makes. No accounts, no keys, no trackers, no analytics: each call goes straight from
+/// the device to a public service that invites this kind of use. The User-Agent names the app and gives a contact
+/// URL, which Planespotters requires and the others ask for.
 public actor FeedClient {
-    public static let userAgent = "FlightMap/0.1 (open source; github.com/abchiaravalle/flight-map)"
+    public static let userAgent = "FlightMap/0.1 (+https://github.com/abchiaravalle/flight-map)"
 
     public struct HTTPError: Error, LocalizedError {
         public var status: Int
@@ -45,12 +46,6 @@ public actor FeedClient {
             return URL(string: String(format: "https://api.adsb.lol/v2/point/%.4f/%.4f/%d", c.center.lat, c.center.lon, Int(c.radiusNM)))!
         case .cell(let c, _):
             return URL(string: String(format: "https://opendata.adsb.fi/api/v3/lat/%.4f/lon/%.4f/dist/%d", c.center.lat, c.center.lon, Int(c.radiusNM)))!
-        case .box(let b):
-            // OpenSky can't take an antimeridian-crossing box; send the wider half (rare, ocean only).
-            var w = b.west, e = b.east
-            if b.crossesAntimeridian { if 180 - w > e + 180 { e = 180 } else { w = -180 } }
-            return URL(string: String(format: "https://opensky-network.org/api/states/all?lamin=%.3f&lomin=%.3f&lamax=%.3f&lomax=%.3f&extended=1",
-                                      b.south, w, b.north, e))!
         }
     }
 
@@ -67,7 +62,7 @@ public actor FeedClient {
 
     public static func routeURL(_ callsign: String) -> URL { URL(string: "https://api.adsbdb.com/v0/callsign/\(callsign)")! }
     public static func photoURL(_ hex: String) -> URL { URL(string: "https://api.planespotters.net/pub/photos/hex/\(hex)")! }
-    public static func trackURL(_ hex: String) -> URL { URL(string: "https://opensky-network.org/api/tracks/all?icao24=\(hex)&time=0")! }
+    public static func traceURL(_ hex: String) -> URL { URL(string: "https://api.adsb.lol/1/trace/full/\(hex)")! }
     public static func metarURL(_ icao: String) -> URL { URL(string: "https://aviationweather.gov/api/data/metar?ids=\(icao)&format=json")! }
     public static let militaryURL = URL(string: "https://opendata.adsb.fi/api/v2/mil")!
 

@@ -31,13 +31,12 @@ public enum PositionSource: String, Codable, Sendable {
 
 /// Which public network answered.
 public enum FeedSource: String, Codable, Sendable, CaseIterable {
-    case adsbfi, adsblol, opensky, sample
+    case adsbfi, adsblol, sample
 
     public var name: String {
         switch self {
         case .adsbfi: return "adsb.fi"
         case .adsblol: return "adsb.lol"
-        case .opensky: return "OpenSky Network"
         case .sample: return "Sample data"
         }
     }
@@ -116,7 +115,7 @@ public struct Aircraft: Identifiable, Equatable, Sendable {
     public var kind: PlaneKind { PlaneKind.classify(category: category, typeCode: typeCode, onGround: onGround) }
 
     /// Fold a fresher report into this one, keeping details the new source didn't send
-    /// (OpenSky has no registration or type; adsb.lol has no type name).
+    /// (adsb.lol sends no type name or owner).
     public func merged(with newer: Aircraft) -> Aircraft {
         var m = newer
         m.callsign = newer.callsign ?? callsign
