@@ -31,12 +31,13 @@ public enum PositionSource: String, Codable, Sendable {
 
 /// Which public network answered.
 public enum FeedSource: String, Codable, Sendable, CaseIterable {
-    case adsbfi, adsblol, sample
+    case adsbfi, adsblol, airframes, sample
 
     public var name: String {
         switch self {
         case .adsbfi: return "adsb.fi"
         case .adsblol: return "adsb.lol"
+        case .airframes: return "Airframes"
         case .sample: return "Sample data"
         }
     }

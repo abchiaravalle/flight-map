@@ -269,17 +269,23 @@ public enum Mercator {
 /// - no take-off seen (first heard already high, e.g. arriving from the ocean) -> show the published route only if
 ///   the plane is on its line and flying toward its destination (RouteCheck)
 public enum RouteResolver {
+    /// Where the destination came from (shown small on the card).
+    public enum Source: String, Sendable { case aircraftMessages, schedule, approach }
+
     public enum Result: Equatable, Sendable {
-        case confirmed(origin: Airport, destination: Airport)       // take-off matches the published route
-        case plausible(origin: Airport, destination: Airport)       // no take-off seen; route fits position + heading
-        case originOnly(origin: Airport, since: Date)               // took off here; destination not known
+        case confirmed(origin: Airport, destination: Airport, source: Source)   // matches where this flight took off
+        case plausible(origin: Airport, destination: Airport, source: Source)   // no take-off seen; fits position + heading
+        case originOnly(origin: Airport, since: Date)                           // took off here; destination not known
         case unknown
 
         public var origin: Airport? {
-            switch self { case .confirmed(let o, _), .plausible(let o, _), .originOnly(let o, _): return o; case .unknown: return nil }
+            switch self { case .confirmed(let o, _, _), .plausible(let o, _, _), .originOnly(let o, _): return o; case .unknown: return nil }
         }
         public var destination: Airport? {
-            switch self { case .confirmed(_, let d), .plausible(_, let d): return d; default: return nil }
+            switch self { case .confirmed(_, let d, _), .plausible(_, let d, _): return d; default: return nil }
+        }
+        public var source: Source? {
+            switch self { case .confirmed(_, _, let s), .plausible(_, _, let s): return s; default: return nil }
         }
     }
 
@@ -324,25 +330,53 @@ public enum RouteResolver {
     }
 
     /// `takeoff`: nil = path not loaded yet or no take-off in it. `pathChecked`: the path lookup has finished.
-    public static func resolve(route: FlightRoute?, takeoff: Takeoff?, pathChecked: Bool,
+    /// `live`: today's route from the plane's own messages (origin, destination), if Airframes has it.
+    /// `approach`: the airport the plane is visibly landing at, if any (see `landingAirport`).
+    public static func resolve(route: FlightRoute?, live: (Airport, Airport)? = nil, approach: Airport? = nil,
+                               takeoff: Takeoff?, pathChecked: Bool,
                                plane: Geo.Point, trackDeg: Double?, onGround: Bool) -> Result? {
+        // Candidate routes, best source first: the aircraft's own messages, then the published schedule.
+        var cands: [(Airport, Airport, Source, Airport?)] = []
+        if let (o, d) = live { cands.append((o, d, .aircraftMessages, nil)) }
+        if let r = route, let o = r.origin, let d = r.destination { cands.append((o, d, .schedule, r.midpoint)) }
+
         if let t = takeoff {
-            if let r = route, let o = r.origin, let d = r.destination {
+            for (o, d, src, mid) in cands {
                 var leg: (Airport, Airport)?
-                if same(o, t.airport) { leg = (o, r.midpoint ?? d) }          // two-leg route: this leg ends at the midpoint
-                else if let m = r.midpoint, same(m, t.airport) { leg = (m, d) }
+                if same(o, t.airport) { leg = (o, mid ?? d) }                   // two-leg route: this leg ends at the midpoint
+                else if let m = mid, same(m, t.airport) { leg = (m, d) }
                 if let (lo, ld) = leg, heading(trackDeg, from: plane, onGround: onGround, toward: ld, awayFrom: lo) {
-                    return .confirmed(origin: lo, destination: ld)
+                    return .confirmed(origin: lo, destination: ld, source: src)
                 }
             }
+            if let a = approach, !same(a, t.airport) { return .confirmed(origin: t.airport, destination: a, source: .approach) }
             return .originOnly(origin: t.airport, since: t.time)
         }
-        // No take-off point (yet).
-        if let r = route, let o = r.origin, let d = r.destination,
-           RouteCheck.fits(plane: plane, trackDeg: trackDeg, onGround: onGround,
-                           origin: Geo.Point(lat: o.lat, lon: o.lon), destination: Geo.Point(lat: d.lat, lon: d.lon)) {
-            return .plausible(origin: o, destination: d)
+        // No take-off point (yet): a candidate must fit the plane's position and heading.
+        for (o, d, src, _) in cands where RouteCheck.fits(plane: plane, trackDeg: trackDeg, onGround: onGround,
+                                                          origin: Geo.Point(lat: o.lat, lon: o.lon), destination: Geo.Point(lat: d.lat, lon: d.lon)) {
+            if let a = approach, !same(a, d) { continue }        // visibly landing somewhere else
+            return .plausible(origin: o, destination: d, source: src)
         }
         return pathChecked ? .unknown : nil      // nil = still waiting for the path
+    }
+
+    /// The airport a plane is visibly landing at: low (under 7,000 ft above the field), descending, within 30 NM,
+    /// and pointed at it (within 25 degrees). Observed now, not predicted.
+    public static func landingAirport(plane p: Geo.Point, altitudeFt: Int?, verticalRateFpm: Int?, trackDeg: Double?,
+                                      onGround: Bool, airports: [Airport]) -> Airport? {
+        guard !onGround, let alt = altitudeFt, let vr = verticalRateFpm, vr < -300, let trk = trackDeg else { return nil }
+        var best: (Airport, Double)?
+        for a in airports where abs(a.lat - p.lat) < 0.6 {
+            let ap = Geo.Point(lat: a.lat, lon: a.lon)
+            let d = Geo.distanceNM(p, ap)
+            guard d < 30, alt - a.elevationFt < 7_000 else { continue }
+            let off = abs(((trk - Geo.bearing(p, ap)) + 540).truncatingRemainder(dividingBy: 360) - 180)
+            guard off < 25 || d < 3 else { continue }
+            // Expected height on a normal 3-degree descent: ~320 ft per NM. Way above that = not landing here yet.
+            guard Double(alt - a.elevationFt) < d * 320 + 2_500 else { continue }
+            if best == nil || d < best!.1 { best = (a, d) }
+        }
+        return best?.0
     }
 }

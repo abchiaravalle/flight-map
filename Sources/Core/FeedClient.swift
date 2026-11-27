@@ -4,7 +4,7 @@ import Foundation
 /// the device to a public service that invites this kind of use. The User-Agent names the app and gives a contact
 /// URL, which Planespotters requires and the others ask for.
 public actor FeedClient {
-    public static let userAgent = "FlightMap/0.4 (+https://github.com/abchiaravalle/flight-map)"
+    public static let userAgent = "FlightMap/0.5 (+https://github.com/abchiaravalle/flight-map)"
 
     public struct HTTPError: Error, LocalizedError {
         public var status: Int
@@ -65,10 +65,12 @@ public actor FeedClient {
     public static func traceURL(_ hex: String) -> URL { URL(string: "https://api.adsb.lol/1/trace/full/\(hex)")! }
     public static func metarURL(_ icao: String) -> URL { URL(string: "https://aviationweather.gov/api/data/metar?ids=\(icao)&format=json")! }
     public static let militaryURL = URL(string: "https://opendata.adsb.fi/api/v2/mil")!
+    /// Every active flight whose departure and destination Airframes has read from the plane's own ACARS messages.
+    public static let liveRoutesURL = URL(string: "https://api.airframes.io/v1/airframes/flights/active/arrdep")!
 
     // MARK: transport
 
-    public func get(_ url: URL) async throws -> Response {
+    public func get(_ url: URL, etag: String? = nil) async throws -> Response {
         var u = url
         if let base = overrideBase, var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) {
             // http://127.0.0.1:port/<host>/<path>?<query>
@@ -76,12 +78,14 @@ public actor FeedClient {
             comps.query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.query
             u = comps.url ?? url
         }
-        let (data, resp) = try await session.data(from: u)
+        var req = URLRequest(url: u)
+        if let etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        let (data, resp) = try await session.data(for: req)
         let http = resp as? HTTPURLResponse
         let status = http?.statusCode ?? 0
         var headers: [String: String] = [:]
         for (k, v) in http?.allHeaderFields ?? [:] { headers[String(describing: k).lowercased()] = String(describing: v) }
-        guard (200..<300).contains(status) || status == 404 else {
+        guard (200..<300).contains(status) || status == 404 || status == 304 else {
             throw HTTPError(status: status, retryAfter: headers["retry-after"].flatMap(TimeInterval.init))
         }
         return Response(data: data, status: status, headers: headers)

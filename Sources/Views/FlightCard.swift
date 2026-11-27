@@ -19,8 +19,8 @@ struct FlightCard: View {
                 header(a, airline: airline, route: d?.resolved?.destination != nil ? d?.route : nil)
                 if let saved = model.savedEntry(for: a), saved.kind == .flownOn { flownBadge(saved) }
                 switch d?.resolved {
-                case .confirmed(let o, let dest)?, .plausible(let o, let dest)?:
-                    RouteStrip(origin: o, destination: dest, aircraft: a).transition(.opacity)
+                case .confirmed(let o, let dest, let src)?, .plausible(let o, let dest, let src)?:
+                    RouteStrip(origin: o, destination: dest, aircraft: a, source: src).transition(.opacity)
                 case .originOnly(let o, let since)?:
                     OriginOnlyStrip(origin: o, since: since, aircraft: a).transition(.opacity)
                 case .unknown?:
@@ -138,6 +138,10 @@ struct FlightCard: View {
             if let g = a.geoAltitudeFt, !a.onGround { DetailRow("GPS altitude", u.altitude(g)) }
             if let r = airline?.radio, !r.isEmpty { DetailRow("Radio callsign", r.capitalized) }
             DetailRow("Position from", "\(a.positionSource.label) via \(a.feed.name)")
+            if let src = model.selectedDetails?.resolved?.source {
+                DetailRow("Route from", src == .aircraftMessages ? "The plane's own messages (Airframes)"
+                          : src == .approach ? "Its approach right now" : "Airline schedule (adsbdb), matched to its take-off")
+            }
         }
         .font(.subheadline)
     }
@@ -244,6 +248,7 @@ struct RouteStrip: View {
     let origin: Airport
     let destination: Airport
     let aircraft: Aircraft
+    var source: RouteResolver.Source = .schedule
 
     /// Same size as the real strip, shown while the route is being looked up (no jump when it arrives).
     static var placeholder: some View {
@@ -295,7 +300,7 @@ struct RouteStrip: View {
             .frame(height: 16)
             if let remaining, !aircraft.onGround {
                 HStack {
-                    Text("\(model.settings.units.distance(remaining)) to go")
+                    Text(source == .approach ? "Landing now · \(model.settings.units.distance(remaining)) out" : "\(model.settings.units.distance(remaining)) to go")
                     if let gs = aircraft.groundSpeedKt, gs > 60 {
                         Spacer()
                         Text("about \(eta(remaining / gs)) at this speed")

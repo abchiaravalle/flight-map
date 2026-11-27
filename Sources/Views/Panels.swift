@@ -324,7 +324,8 @@ struct SettingsView: View {
                 Section {
                     SourceRow(name: "adsb.fi", what: "Live plane positions (main source)", license: "Open data, personal use", url: "https://adsb.fi")
                     SourceRow(name: "adsb.lol", what: "Backup positions and flight paths", license: "ODbL 1.0", url: "https://adsb.lol")
-                    SourceRow(name: "adsbdb", what: "Flight routes by flight number", license: "Free public API", url: "https://www.adsbdb.com")
+                    SourceRow(name: "Airframes", what: "Today's departure and destination, from planes' own ACARS messages", license: "Community data", url: "https://airframes.io")
+                    SourceRow(name: "adsbdb", what: "Airline schedule routes by flight number", license: "Free public API", url: "https://www.adsbdb.com")
                     SourceRow(name: "Planespotters.net", what: "Aircraft photos, credited to each photographer", license: "Photo API terms", url: "https://www.planespotters.net")
                     SourceRow(name: "RainViewer", what: "Weather radar", license: "Free personal use", url: "https://www.rainviewer.com")
                     SourceRow(name: "aviationweather.gov", what: "Airport weather (NOAA, US government)", license: "Public domain", url: "https://aviationweather.gov")

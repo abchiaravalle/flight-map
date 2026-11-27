@@ -233,3 +233,66 @@ public enum DetailDecoder {
                               weather: m["wxString"] as? String)
     }
 }
+
+
+/// Today's route for one flight, read from the aircraft's own ACARS messages (Airframes community network).
+public struct LiveRoute: Equatable, Sendable {
+    public var tail: String              // normalized: uppercase, no dash ("N873UA", "XAVUB")
+    public var flightIata: String?       // "UA758" (leading zeros removed)
+    public var departure: String         // ICAO "KATL"
+    public var destination: String       // ICAO "SEQM"
+    public var lat: Double?
+    public var lon: Double?
+    public var updated: Date?
+}
+
+public enum AirframesDecoder {
+    /// api.airframes.io/v1/airframes/flights/active/arrdep: every active flight with both airports known.
+    public static func arrdep(_ data: Data) -> [LiveRoute] {
+        guard let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+        let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var out: [LiveRoute] = []
+        out.reserveCapacity(rows.count)
+        for r in rows {
+            guard let dep = r["departingAirport"] as? String, let dst = r["destinationAirport"] as? String,
+                  dep.count == 4, dst.count == 4, dep != dst else { continue }
+            let tail = ((r["airframe"] as? [String: Any])?["tail"] as? String).map(normalizeTail) ?? ""
+            var fi = ((r["flightIata"] as? String) ?? (r["flight"] as? String))?.uppercased()
+            if let f = fi, f.count >= 3 {
+                let code = String(f.prefix(2)), num = f.dropFirst(2).drop(while: { $0 == "0" })
+                fi = num.isEmpty ? nil : code + num
+            }
+            guard !tail.isEmpty || fi != nil else { continue }
+            out.append(LiveRoute(tail: tail, flightIata: fi, departure: dep, destination: dst,
+                                 lat: FeedDecoder.num(r["latitude"]), lon: FeedDecoder.num(r["longitude"]),
+                                 updated: (r["updatedAt"] as? String).flatMap { iso.date(from: $0) }))
+        }
+        return out
+    }
+
+    public static func normalizeTail(_ s: String) -> String { s.uppercased().filter { $0.isLetter || $0.isNumber } }
+}
+
+/// Lookup table over one download of the Airframes list.
+public struct LiveRouteIndex: Sendable {
+    public private(set) var byTail: [String: LiveRoute] = [:]
+    public private(set) var byFlight: [String: [LiveRoute]] = [:]
+    public var count: Int { byTail.count }
+    public init(_ routes: [LiveRoute] = []) {
+        for r in routes {
+            if !r.tail.isEmpty, (byTail[r.tail]?.updated ?? .distantPast) <= (r.updated ?? .distantPast) { byTail[r.tail] = r }
+            if let f = r.flightIata { byFlight[f, default: []].append(r) }
+        }
+    }
+
+    /// By registration first; else by flight number (e.g. DAL500 -> DL500) when exactly one such flight is near the plane.
+    public func route(registration: String?, iataFlight: String?, near p: Geo.Point) -> LiveRoute? {
+        if let reg = registration, let r = byTail[AirframesDecoder.normalizeTail(reg)] { return r }
+        guard let f = iataFlight, let cands = byFlight[f] else { return nil }
+        let near = cands.filter { r in
+            guard let la = r.lat, let lo = r.lon else { return false }
+            return Geo.distanceNM(p, Geo.Point(lat: la, lon: lo)) < 150
+        }
+        return near.count == 1 ? near[0] : nil
+    }
+}

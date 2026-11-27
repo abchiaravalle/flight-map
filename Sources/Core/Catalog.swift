@@ -81,6 +81,14 @@ public final class Catalog: @unchecked Sendable {
         return airlinesByICAO[p]
     }
 
+    /// "DAL500" -> "DL500" (the form airlines print on tickets), when the airline has an IATA code.
+    public func iataFlight(forCallsign cs: String) -> String? {
+        guard let a = airline(forCallsign: cs), !a.iata.isEmpty else { return nil }
+        let num = cs.dropFirst(3).drop(while: { $0 == "0" })
+        guard !num.isEmpty, num.allSatisfy({ $0.isNumber || $0.isLetter }) else { return nil }
+        return a.iata + num
+    }
+
     /// "DL500" / "DL 500" -> "DAL500" (callsign form) when we know the airline; otherwise nil.
     public func callsign(fromFlightNumber s: String) -> String? {
         let t = s.uppercased().replacingOccurrences(of: " ", with: "")

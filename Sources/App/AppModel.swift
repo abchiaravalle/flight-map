@@ -40,8 +40,9 @@ struct FlightDetails: Equatable {
     var route: FlightRoute?
     var routeChecked = false
     var routeLooksWrong = false
-    /// What the card and map actually show (published route checked against where this flight took off).
+    /// What the card and map actually show (routes checked against where this flight took off).
     var resolved: RouteResolver.Result?
+    var liveChecked = false
     var photo: AircraftPhoto?
     var photoChecked = false
     var track: [TrackPoint] = []
@@ -332,15 +333,51 @@ final class AppModel {
         guard let hex = selectedHex, let a = store.aircraft[hex] else { return }
         tapTime[hex] = CACurrentMediaTime()
         if details[hex] == nil { details[hex] = FlightDetails() }
+        startReresolving(hex)
         if sampleMode { loadSampleDetails(hex); return }
         let cs = a.callsign
         Task(priority: .userInitiated) { await loadRoute(hex: hex, callsign: cs); timing(hex, "route \(details[hex]?.route != nil ? "found" : "none") wrong=\(details[hex]?.routeLooksWrong ?? false)") }
         Task { await loadPhoto(hex: hex, registration: a.registration); timing(hex, "photo") }
+        Task(priority: .userInitiated) {
+            await ensureLiveRoutes()
+            details[hex]?.liveChecked = true
+            resolveRoute(hex: hex)
+            timing(hex, "live routes")
+        }
         Task { await loadTrack(hex: hex); timing(hex, "track \(details[hex]?.track.count ?? 0) pts") }
     }
 
     /// Routes by callsign, kept for the session ("none" cached too). Filled ahead of time for planes near the middle
     /// of the screen, so most taps show the route instantly.
+    /// Today's routes from aircraft messages (Airframes). One ~600 KB download, used for every tap for 3 minutes;
+    /// fetched only when someone taps a plane (never on a timer), with ETag so an unchanged list costs nothing.
+    @ObservationIgnored private var liveRoutes = LiveRouteIndex()
+    @ObservationIgnored private var liveRoutesAt: Date = .distantPast
+    @ObservationIgnored private var liveRoutesETag: String?
+    @ObservationIgnored private var liveRoutesTask: Task<Void, Never>?
+
+    private func ensureLiveRoutes() async {
+        if Date().timeIntervalSince(liveRoutesAt) < 180 { return }
+        if let t = liveRoutesTask { await t.value; return }
+        let client = self.client, etag = liveRoutesETag
+        let t = Task { [weak self] in
+            let resp = try? await client.get(FeedClient.liveRoutesURL, etag: etag)
+            guard let self else { return }
+            if let resp, resp.status == 200 {
+                let data = resp.data
+                let routes = await Task.detached(priority: .userInitiated) { AirframesDecoder.arrdep(data) }.value
+                if !routes.isEmpty { self.liveRoutes = LiveRouteIndex(routes) }
+                self.liveRoutesETag = resp.headers["etag"]
+            }
+            if resp != nil { self.liveRoutesAt = Date() }
+            self.requestLog[.airframes, default: 0] += 1
+            if self.debugLog { print("FMLOG live routes \(resp?.status ?? -1) count=\(self.liveRoutes.count)") }
+        }
+        liveRoutesTask = t
+        await t.value
+        liveRoutesTask = nil
+    }
+
     @ObservationIgnored private var routeCache: [String: FlightRoute?] = [:]
     @ObservationIgnored private var routeInFlight: [String: Task<FlightRoute?, Never>] = [:]
 
@@ -366,20 +403,41 @@ final class AppModel {
         resolveRoute(hex: hex)
     }
 
-    /// Combine the published route with where the plane's own path says it took off.
+    /// Combine today's route from aircraft messages, the published schedule, what the plane is doing now and where
+    /// its own path says it took off.
     func resolveRoute(hex: String) {
         guard var d = details[hex], let a = store.aircraft[hex] else { return }
-        // Wait for the route lookup; the path may still be loading (then a fitting route shows as "plausible").
-        guard d.routeChecked || d.trackChecked else { return }
+        // Wait until the first sources are in, so the card doesn't flash a route and then change it.
+        guard d.liveChecked || sampleMode, d.routeChecked || d.trackChecked else { return }
+        let p = Geo.Point(lat: a.lat, lon: a.lon)
         let takeoff = d.trackChecked ? RouteResolver.takeoff(from: d.track, airports: catalog.airports) : nil
-        let pathDone = d.trackChecked
-        let r = RouteResolver.resolve(route: d.routeChecked ? d.route : nil, takeoff: takeoff,
-                                      pathChecked: pathDone && d.routeChecked,
-                                      plane: Geo.Point(lat: a.lat, lon: a.lon), trackDeg: a.trackDeg, onGround: a.onGround)
-        // Don't show a published route that the path then contradicts: until the path is in, only a route that
-        // also fits the plane's position and heading is shown.
+        var live: (Airport, Airport)?
+        let iata = a.callsign.flatMap { catalog.iataFlight(forCallsign: $0) }
+        if let lr = liveRoutes.route(registration: a.registration, iataFlight: iata, near: p),
+           let o = catalog.airport(code: lr.departure), let dst = catalog.airport(code: lr.destination) {
+            live = (o, dst)
+        }
+        let approach = RouteResolver.landingAirport(plane: p, altitudeFt: a.altitudeFt, verticalRateFpm: a.verticalRateFpm,
+                                                    trackDeg: a.trackDeg, onGround: a.onGround, airports: catalog.airports)
+        let r = RouteResolver.resolve(route: d.routeChecked ? d.route : nil, live: live, approach: approach,
+                                      takeoff: takeoff, pathChecked: d.trackChecked && d.routeChecked,
+                                      plane: p, trackDeg: a.trackDeg, onGround: a.onGround)
         if d.resolved != r { d.resolved = r; details[hex] = d; routeVersion &+= 1 }
-        if debugLog { timing(hex, "resolved \(String(describing: r))") }
+        if debugLog { timing(hex, "resolved live=\(live.map { "\($0.0.code)-\($0.1.code)" } ?? "none") -> \(r.map { "\($0.origin?.code ?? "?")-\($0.destination?.code ?? "?") \($0.source?.rawValue ?? "")" } ?? "nil")") }
+    }
+
+    /// Re-check the selected flight now and then (it may start its approach, or the live list may gain it).
+    @ObservationIgnored private var reresolveTask: Task<Void, Never>?
+    private func startReresolving(_ hex: String) {
+        reresolveTask?.cancel()
+        reresolveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(20))
+                guard let self, self.selectedHex == hex else { return }
+                if self.details[hex]?.resolved?.destination == nil { await self.ensureLiveRoutes() }
+                self.resolveRoute(hex: hex)
+            }
+        }
     }
 
     private func loadRoute(hex: String, callsign: String?) async {
@@ -764,6 +822,24 @@ final class AppModel {
             Task { try? await Task.sleep(for: .seconds(d.double(forKey: "tapAfter"))); applyTestLaunchArgs() }
             return
         }
+        if d.integer(forKey: "tapEach") > 0, !tapDelayed {
+            tapDelayed = true
+            let n = d.integer(forKey: "tapEach")
+            Task { [weak self] in
+                guard let self else { return }
+                let b = self.visibleBox
+                let picks = self.store.aircraft.values.filter { b.contains(Geo.Point(lat: $0.lat, lon: $0.lon)) && !$0.onGround
+                    && ($0.callsign.map { self.catalog.airline(forCallsign: $0) != nil } ?? false) }.sorted { $0.hex < $1.hex }.prefix(n)
+                for a in picks {
+                    self.select(a.hex)
+                    try? await Task.sleep(for: .seconds(4))
+                    let r = self.details[a.hex]?.resolved
+                    print("FMEACH \(a.callsign ?? a.hex) \(a.registration ?? "-") -> \(r?.origin?.code ?? "?") to \(r?.destination?.code ?? "UNKNOWN") [\(r?.source?.rawValue ?? (r == nil ? "pending" : "origin only"))]")
+                }
+                print("FMEACH done")
+            }
+            return
+        }
         if d.bool(forKey: "tapAirline") {
             // Live tap test: select an airline flight in view (has a callsign like DAL123), as a finger tap would.
             // -tapCallsign XXX picks that flight if it's in view.
@@ -805,6 +881,7 @@ final class AppModel {
     private func loadSampleDetails(_ hex: String) {
         guard let a = store.aircraft[hex] else { return }
         var d = FlightDetails(routeChecked: true, photoChecked: true, trackChecked: true)
+        d.liveChecked = true
         if let u = Bundle.main.url(forResource: "sample_route", withExtension: "json"), let data = try? Data(contentsOf: u),
            let r = DetailDecoder.route(data), r.callsign == a.callsign {
             d.route = r

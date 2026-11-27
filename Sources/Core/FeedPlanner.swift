@@ -53,7 +53,7 @@ public struct FeedPlanner: Sendable {
         case .adsblol:
             if let r = lolRemaining, r <= 500 - Self.adsblolDailyBudget { return false }
             return lolUsed(now) < Self.adsblolDailyBudget && now.timeIntervalSince(last) >= Self.adsblolSpacing
-        case .sample: return false
+        case .airframes, .sample: return false
         }
     }
 

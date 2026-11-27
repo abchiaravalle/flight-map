@@ -489,7 +489,7 @@ final class RouteResolverTests: XCTestCase {
         let overTN = Geo.Point(lat: 35.8, lon: -86.4)        // between ATL and ORD
         // Take-off matches the published origin and the plane heads for the destination: full route.
         XCTAssertEqual(RouteResolver.resolve(route: route("ATL", "ORD"), takeoff: t, pathChecked: true, plane: overTN, trackDeg: 330, onGround: false),
-                       .confirmed(origin: atl, destination: ap("ORD")))
+                       .confirmed(origin: atl, destination: ap("ORD"), source: .schedule))
         // Published route is another trip on the same flight number (11 of 12 real cases on 2026-11-27): show where it took off.
         if case .originOnly(let o, _)? = RouteResolver.resolve(route: route("DTW", "PHX"), takeoff: t, pathChecked: true, plane: overTN, trackDeg: 330, onGround: false) {
             XCTAssertEqual(o.iata, "ATL")
@@ -500,13 +500,53 @@ final class RouteResolverTests: XCTestCase {
         }
         // Two-leg route, plane on the second leg.
         XCTAssertEqual(RouteResolver.resolve(route: route("MIA", "ORD", mid: "ATL"), takeoff: t, pathChecked: true, plane: overTN, trackDeg: 330, onGround: false),
-                       .confirmed(origin: atl, destination: ap("ORD")))
+                       .confirmed(origin: atl, destination: ap("ORD"), source: .schedule))
         // No take-off seen (arrived from the ocean): published route only if it fits position + heading.
         let nearLAX = Geo.Point(lat: 32.9, lon: -116.9)
         XCTAssertEqual(RouteResolver.resolve(route: route("PTY", "LAX"), takeoff: nil, pathChecked: true, plane: nearLAX, trackDeg: 315, onGround: false),
-                       .plausible(origin: ap("PTY"), destination: ap("LAX")))
+                       .plausible(origin: ap("PTY"), destination: ap("LAX"), source: .schedule))
         XCTAssertEqual(RouteResolver.resolve(route: route("SEA", "LAS"), takeoff: nil, pathChecked: true, plane: overTN, trackDeg: 20, onGround: false), .unknown)
         // Still waiting for the path and the route doesn't fit: show nothing yet (placeholder), never a wrong route.
         XCTAssertNil(RouteResolver.resolve(route: route("SEA", "LAS"), takeoff: nil, pathChecked: false, plane: overTN, trackDeg: 20, onGround: false))
+    }
+
+    func testLiveRouteBeatsWrongSchedule() {
+        let atl = ap("ATL"), t = RouteResolver.Takeoff(airport: atl, time: Date())
+        let overTN = Geo.Point(lat: 35.8, lon: -86.4)
+        // Schedule says DTW-PHX (another trip); the plane's own messages say ATL-ORD and it took off at ATL.
+        XCTAssertEqual(RouteResolver.resolve(route: route("DTW", "PHX"), live: (atl, ap("ORD")), takeoff: t, pathChecked: true,
+                                             plane: overTN, trackDeg: 330, onGround: false),
+                       .confirmed(origin: atl, destination: ap("ORD"), source: .aircraftMessages))
+        // A stale live entry for the previous leg (ORD-ATL) must NOT be shown for a plane that took off at ATL.
+        if case .originOnly? = RouteResolver.resolve(route: nil, live: (ap("ORD"), atl), takeoff: t, pathChecked: true,
+                                                     plane: overTN, trackDeg: 330, onGround: false) {} else { XCTFail("previous leg shown") }
+    }
+
+    func testLandingAirport() {
+        let cat = Self.catalog
+        // 12 NM southwest of CLT, 3,500 ft, descending, pointed at the field: landing at CLT.
+        let clt = ap("CLT")
+        let p = Geo.destination(Geo.Point(lat: clt.lat, lon: clt.lon), bearingDeg: 225, distanceNM: 12)
+        XCTAssertEqual(RouteResolver.landingAirport(plane: p, altitudeFt: 3_500, verticalRateFpm: -800, trackDeg: 45, onGround: false,
+                                                    airports: cat.airports)?.iata, "CLT")
+        // Same spot, climbing out: not landing.
+        XCTAssertNil(RouteResolver.landingAirport(plane: p, altitudeFt: 3_500, verticalRateFpm: 1_500, trackDeg: 225, onGround: false, airports: cat.airports))
+        // Cruising high overhead and descending gently: not an approach.
+        XCTAssertNil(RouteResolver.landingAirport(plane: p, altitudeFt: 30_000, verticalRateFpm: -500, trackDeg: 45, onGround: false, airports: cat.airports))
+        // An approach to CLT overrides nothing else: with take-off at ATL and no route, the card says ATL -> CLT.
+        let t = RouteResolver.Takeoff(airport: ap("ATL"), time: Date())
+        XCTAssertEqual(RouteResolver.resolve(route: nil, approach: clt, takeoff: t, pathChecked: true, plane: p, trackDeg: 45, onGround: false),
+                       .confirmed(origin: ap("ATL"), destination: clt, source: .approach))
+    }
+
+    func testAirframesDecoderAndIndex() throws {
+        let rows = AirframesDecoder.arrdep(try fixture("airframes_arrdep"))
+        XCTAssertGreaterThan(rows.count, 10)
+        XCTAssertTrue(rows.allSatisfy { $0.departure.count == 4 && $0.destination.count == 4 })
+        XCTAssertTrue(rows.allSatisfy { $0.tail == $0.tail.uppercased() && !$0.tail.contains("-") })
+        let idx = LiveRouteIndex(rows)
+        let first = rows.first { !$0.tail.isEmpty }!
+        XCTAssertEqual(idx.route(registration: first.tail, iataFlight: nil, near: Geo.Point(lat: 0, lon: 0))?.destination, first.destination)
+        XCTAssertEqual(Self.catalog.iataFlight(forCallsign: "DAL0500"), "DL500")
     }
 }
