@@ -145,7 +145,7 @@ struct SavedPlaneEditor: View {
                 Section {
                     Toggle("Tell me when it takes off or lands", isOn: $notify)
                 } footer: {
-                    Text("Checked while the app is open, and now and then in the background.")
+                    Text("Works while the app is open.")
                 }
                 if let plane {
                     Section { Button("Remove", role: .destructive) { model.remove(plane); dismiss() } }

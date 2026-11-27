@@ -18,8 +18,9 @@ struct FlightCard: View {
                 }
                 header(a, airline: airline, route: d?.route)
                 if let saved = model.savedEntry(for: a), saved.kind == .flownOn { flownBadge(saved) }
-                if let d, let r = d.route, !d.routeLooksWrong { RouteStrip(route: r, aircraft: a) }
+                if let d, let r = d.route, !d.routeLooksWrong { RouteStrip(route: r, aircraft: a).transition(.opacity) }
                 else if d?.routeLooksWrong == true { routeUnsure }
+                else if d?.routeChecked != true, a.callsign != nil { RouteStrip.placeholder }
                 TimelineView(.periodic(from: .now, by: 1)) { ctx in stats(a, at: ctx.date) }
                 actions(a)
                 if !compact || expanded {
@@ -45,6 +46,7 @@ struct FlightCard: View {
                     else if g.translation.height > 30 { if expanded { expanded = false } else { model.select(nil) } }
                 }
             })
+            .animation(.easeOut(duration: 0.2), value: model.selectedDetails?.routeChecked)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("flightCard")
         }
@@ -239,6 +241,25 @@ struct RouteStrip: View {
     @Environment(AppModel.self) private var model
     let route: FlightRoute
     let aircraft: Aircraft
+
+    /// Same size as the real strip, shown while the route is being looked up (no jump when it arrives).
+    static var placeholder: some View {
+        VStack(spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) { bar(44, 18); bar(70, 10) }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 4) { bar(44, 18); bar(70, 10) }
+            }
+            Capsule().fill(.white.opacity(0.10)).frame(height: 4).padding(.vertical, 6)
+        }
+        .padding(12)
+        .background(.white.opacity(0.06), in: .rect(cornerRadius: 18))
+        .accessibilityLabel("Looking up the route")
+        .accessibilityIdentifier("routeLoading")
+    }
+    private static func bar(_ w: CGFloat, _ h: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: 4).fill(.white.opacity(0.12)).frame(width: w, height: h)
+    }
     var body: some View {
         let o = route.origin, d = route.destination
         let progress: Double? = {

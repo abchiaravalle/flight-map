@@ -118,8 +118,13 @@ final class AppModel {
     let sampleMode: Bool
     let uiTest: Bool
     @ObservationIgnored let debugLog = UserDefaults.standard.bool(forKey: "fmLog")
+    let lagTest = UserDefaults.standard.bool(forKey: "lagTest")
+    static let lagMarker = Geo.Point(lat: 36.0, lon: -89.0)
+    static let lagMarkerHex = "c1a900"
     /// Bumps whenever the plane list changes (the map layer redraws only when needed).
     @ObservationIgnored private(set) var storeVersion = 0
+    /// Bumps when a selected plane's route or path arrives (the map draws the lines at once, not on its 2 s timer).
+    @ObservationIgnored private(set) var routeVersion = 0
     /// How much of the visible area has been loaded (for the status pill while a big view fills).
     var fill: (done: Int, total: Int) = (0, 0)
     @ObservationIgnored private var loop: Task<Void, Never>?
@@ -137,6 +142,7 @@ final class AppModel {
         client = FeedClient(overrideBase: base)
         if sampleMode {
             settings = AppSettings()
+            if lagTest { settings.showLabels = false; settings.showAirports = false }
             SavedStore.disabled = true          // sample/test runs never touch the real saved list
             saved = []
         }
@@ -154,6 +160,7 @@ final class AppModel {
             let p = v.split(separator: ",").compactMap { Double($0) }
             if p.count == 3 { return GeoBox(center: Geo.Point(lat: p[0], lon: p[1]), latSpan: p[2], lonSpan: p[2]) }
         }
+        if UserDefaults.standard.bool(forKey: "lagTest") { return GeoBox(center: lagMarker, latSpan: 2.5, lonSpan: 2.5) }
         if sample { return GeoBox(center: Geo.Point(lat: 34.0, lon: -84.4), latSpan: 3.2, lonSpan: 3.2) }
         // A regional view loads in a few seconds (the whole country takes ~40 requests at 1 per second).
         let zones: [String: (Double, Double)] = [
@@ -202,6 +209,7 @@ final class AppModel {
     /// Called when a pan/zoom ENDS (not every frame).
     func viewChanged(_ box: GeoBox) {
         visibleBox = box
+        prefetchRoutes()
         if !sampleMode {
             UserDefaults.standard.set(String(format: "%.4f,%.4f,%.3f", box.center.lat, box.center.lon, max(box.latSpan, 0.05)), forKey: "lastView")
         }
@@ -249,6 +257,7 @@ final class AppModel {
             cellPayload[cell.key] = resp.data.count
             if debugLog { print(String(format: "FMLOG %.3f OK %@ planes=%d bytes=%d store=%d", fetched.timeIntervalSince1970, feed.rawValue, result.aircraft.count, resp.data.count, store.count)) }
             apply(result.aircraft, coverage: .circle(cell), at: fetched)
+            if status.lastUpdate == nil { prefetchRoutes() }
             status.lastUpdate = fetched
             status.activeFeed = feed
             status.problem = nil
@@ -309,24 +318,87 @@ final class AppModel {
         if let a { loadWeather(a) }
     }
 
+    @ObservationIgnored var tapTime: [String: CFTimeInterval] = [:]
+    @ObservationIgnored private var tapDelayed = false
+    func timing(_ hex: String, _ what: String) {
+        guard debugLog, let t = tapTime[hex] else { return }
+        print(String(format: "FMTAP %@ %@ +%.0f ms", hex, what, (CACurrentMediaTime() - t) * 1000))
+    }
+
     private func selectionChanged() {
         following = false
         guard let hex = selectedHex, let a = store.aircraft[hex] else { return }
+        tapTime[hex] = CACurrentMediaTime()
         if details[hex] == nil { details[hex] = FlightDetails() }
         if sampleMode { loadSampleDetails(hex); return }
         let cs = a.callsign
-        Task { await loadRoute(hex: hex, callsign: cs) }
-        Task { await loadPhoto(hex: hex, registration: a.registration) }
-        Task { await loadTrack(hex: hex) }
+        Task(priority: .userInitiated) { await loadRoute(hex: hex, callsign: cs); timing(hex, "route \(details[hex]?.route != nil ? "found" : "none") wrong=\(details[hex]?.routeLooksWrong ?? false)") }
+        Task { await loadPhoto(hex: hex, registration: a.registration); timing(hex, "photo") }
+        Task { await loadTrack(hex: hex); timing(hex, "track \(details[hex]?.track.count ?? 0) pts") }
     }
 
-    private func loadRoute(hex: String, callsign: String?) async {
-        guard let cs = callsign, cs.count >= 3, details[hex]?.routeChecked == false else { details[hex]?.routeChecked = true; return }
-        let r = try? await client.get(FeedClient.routeURL(cs))
-        let route = r.flatMap { $0.status == 200 ? DetailDecoder.route($0.data) : nil }
+    /// Routes by callsign, kept for the session ("none" cached too). Filled ahead of time for planes near the middle
+    /// of the screen, so most taps show the route instantly.
+    @ObservationIgnored private var routeCache: [String: FlightRoute?] = [:]
+    @ObservationIgnored private var routeInFlight: [String: Task<FlightRoute?, Never>] = [:]
+
+    private func route(for cs: String) async -> FlightRoute? {
+        if let hit = routeCache[cs] { return hit }
+        if let t = routeInFlight[cs] { return await t.value }
+        let client = self.client
+        let t = Task<FlightRoute?, Never> {
+            guard let r = try? await client.get(FeedClient.routeURL(cs)), r.status == 200 else { return nil }
+            return DetailDecoder.route(r.data)
+        }
+        routeInFlight[cs] = t
+        let v = await t.value
+        routeInFlight[cs] = nil
+        routeCache[cs] = .some(v)
+        return v
+    }
+
+    private func applyRoute(_ route: FlightRoute?, hex: String) {
         details[hex]?.route = route
         details[hex]?.routeChecked = true
         details[hex]?.routeLooksWrong = route.map { !routeFits($0, hex: hex) } ?? false
+        routeVersion &+= 1
+    }
+
+    private func loadRoute(hex: String, callsign: String?) async {
+        guard let cs = callsign, cs.count >= 3, catalog.airline(forCallsign: cs) != nil || cs.first?.isLetter == true else {
+            details[hex]?.routeChecked = true; return
+        }
+        if let hit = routeCache[cs] { applyRoute(hit, hex: hex); timing(hex, "route from cache"); return }
+        // A tap goes first: pause the background look-ahead so it can't hold this request up.
+        prefetchTask?.cancel()
+        applyRoute(await route(for: cs), hex: hex)
+        prefetchRoutes()
+    }
+
+    /// Look up routes for the airline flights nearest the middle of the view, one every ~0.6 s (adsbdb allows
+    /// hundreds a minute), so a tap usually finds the route already here. Stops at 12 per view.
+    @ObservationIgnored private var prefetchTask: Task<Void, Never>?
+    func prefetchRoutes() {
+        guard !sampleMode else { return }
+        prefetchTask?.cancel()
+        prefetchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))       // wait until the map settles
+            guard let self, !Task.isCancelled else { return }
+            let c = self.visibleBox.center
+            let b = self.visibleBox
+            let picks = self.store.aircraft.values
+                .filter { !$0.onGround && b.contains(Geo.Point(lat: $0.lat, lon: $0.lon)) }
+                .compactMap { a -> (String, Double)? in
+                    guard let cs = a.callsign, self.catalog.airline(forCallsign: cs) != nil, self.routeCache[cs] == nil else { return nil }
+                    return (cs, Geo.distanceNM(c, Geo.Point(lat: a.lat, lon: a.lon)))
+                }
+                .sorted { $0.1 < $1.1 }.prefix(12)
+            for (cs, _) in picks {
+                if Task.isCancelled { return }
+                _ = await self.route(for: cs)
+                try? await Task.sleep(for: .milliseconds(600))
+            }
+        }
     }
 
     func routeFits(_ r: FlightRoute, hex: String) -> Bool {
@@ -354,8 +426,11 @@ final class AppModel {
         if debugLog { print("FMLOG \(Date().timeIntervalSince1970) REQ adsblol trace \(hex)") }
         let r = try? await client.get(FeedClient.traceURL(hex))
         if let rem = r?.headers["x-ratelimit-remaining"].flatMap({ Int($0.split(separator: ",").first ?? "") }) { planner.lolRemaining = rem }
-        details[hex]?.track = r.map { $0.status == 200 ? DetailDecoder.trace($0.data) : [] } ?? []
+        let data = r?.status == 200 ? r?.data : nil
+        let pts = await Task.detached(priority: .userInitiated) { data.map(DetailDecoder.trace) ?? [] }.value
+        details[hex]?.track = pts
         details[hex]?.trackChecked = true
+        routeVersion &+= 1
     }
 
     /// The trail to draw: adsb.lol's path for this flight, then what we've seen since, ending at the plane.
@@ -606,6 +681,14 @@ final class AppModel {
                                              lat: p.lat, lon: p.lon, altitudeFt: 30000, groundSpeedKt: 1, trackDeg: trk, feed: .sample))
             }
         }
+        // Lag test: one parked marker plane (pure cyan) at a fixed spot; MapCanvas draws a magenta ring there with
+        // MapKit itself, so any gap between the two on screen is how far planes trail the map.
+        if lagTest {
+            res.aircraft.removeAll { Geo.distanceNM(Geo.Point(lat: $0.lat, lon: $0.lon), Self.lagMarker) < 60 }
+            res.aircraft.append(Aircraft(hex: Self.lagMarkerHex, callsign: "MARKER", typeCode: "B738", category: "A3",
+                                         lat: Self.lagMarker.lat, lon: Self.lagMarker.lon, altitudeFt: 30000,
+                                         groundSpeedKt: 0, trackDeg: 0, feed: .sample))
+        }
         // Speed test: N made-up planes spread over the lower 48 (never shown outside -sampleStress).
         let stress = UserDefaults.standard.integer(forKey: "sampleStress")
         if stress > 0 {
@@ -615,8 +698,10 @@ final class AppModel {
             for i in 0..<stress {
                 let k = Int.random(in: 0..<types.count, using: &rng)
                 let ground = Int.random(in: 0..<10, using: &rng) == 0
+                let la = Double.random(in: 26...48, using: &rng), lo = Double.random(in: -123 ... -70, using: &rng)
+                if lagTest, Geo.distanceNM(Geo.Point(lat: la, lon: lo), Self.lagMarker) < 60 { continue }
                 res.aircraft.append(Aircraft(hex: String(format: "f%05x", i), callsign: String(format: "TST%d", i), typeCode: types[k],
-                                             category: cats[k], lat: Double.random(in: 26...48, using: &rng), lon: Double.random(in: -123 ... -70, using: &rng),
+                                             category: cats[k], lat: la, lon: lo,
                                              altitudeFt: ground ? nil : Int.random(in: 1000...41000, using: &rng), onGround: ground,
                                              groundSpeedKt: ground ? 0 : Double.random(in: 120...520, using: &rng), trackDeg: Double.random(in: 0..<360, using: &rng),
                                              feed: .sample))
@@ -654,6 +739,20 @@ final class AppModel {
         if let look = d.string(forKey: "look").flatMap(MapLook.init(rawValue:)) { settings.look = look }
         if let code = d.string(forKey: "airport"), let a = catalog.airport(code: code) { selectAirport(a) }
         if let q = d.string(forKey: "search") { showingSearch = true; searchText = q }
+        // -tapAfter N: wait N extra seconds before the test tap (lets the route prefetch run, like a user looking first).
+        if d.bool(forKey: "tapAirline"), d.double(forKey: "tapAfter") > 0, !tapDelayed {
+            tapDelayed = true
+            Task { try? await Task.sleep(for: .seconds(d.double(forKey: "tapAfter"))); applyTestLaunchArgs() }
+            return
+        }
+        if d.bool(forKey: "tapAirline") {
+            // Live tap test: select an airline flight in view (has a callsign like DAL123), as a finger tap would.
+            let b = visibleBox
+            if let a = store.aircraft.values.filter({ b.contains(Geo.Point(lat: $0.lat, lon: $0.lon)) && !$0.onGround
+                && ($0.callsign.map { catalog.airline(forCallsign: $0) != nil } ?? false) }).sorted(by: { $0.hex < $1.hex }).first {
+                select(a.hex)
+            }
+        }
         switch d.string(forKey: "sheet") {
         case "settings": showingSettings = true
         case "filters": showingFilters = true

@@ -90,7 +90,7 @@ final class PlaneImageCache {
     static let shared = PlaneImageCache()
     private var cache: [String: CGImage] = [:]
 
-    enum State: Int { case normal, selected, emergency, dimmed }
+    enum State: Int { case normal, selected, emergency, dimmed, marker }
 
     func image(kind: PlaneKind, band: Int, state: State, scale: CGFloat) -> CGImage? {
         let key = "\(kind.rawValue)-\(band)-\(state.rawValue)-\(Int(scale * 10))"
@@ -112,10 +112,15 @@ final class PlaneImageCache {
         ctx.translateBy(x: pad + pt / 2, y: pad + pt / 2)
         ctx.scaleBy(x: pt / 2, y: pt / 2)
         let path = PlaneShapes.path(for: kind)
+        if state == .marker {      // lag test: flat pure cyan, nothing else, so it can be found in video frames
+            ctx.addPath(path); ctx.setFillColor(CGColor(srgbRed: 0, green: 1, blue: 1, alpha: 1)); ctx.fillPath()
+            return ctx.makeImage()
+        }
         let fill: CGColor
         switch state {
         case .emergency: fill = CGColor(srgbRed: 1, green: 0.23, blue: 0.27, alpha: 1)
         case .selected: fill = CGColor(srgbRed: 1, green: 0.84, blue: 0.3, alpha: 1)
+        case .marker: fill = CGColor(srgbRed: 0, green: 1, blue: 1, alpha: 1)
         case .dimmed:
             let c = AltitudePalette.bandColor(band); fill = CGColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 0.55)
         case .normal:

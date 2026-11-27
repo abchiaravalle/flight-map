@@ -4,7 +4,7 @@ import Foundation
 /// the device to a public service that invites this kind of use. The User-Agent names the app and gives a contact
 /// URL, which Planespotters requires and the others ask for.
 public actor FeedClient {
-    public static let userAgent = "FlightMap/0.2 (+https://github.com/abchiaravalle/flight-map)"
+    public static let userAgent = "FlightMap/0.3 (+https://github.com/abchiaravalle/flight-map)"
 
     public struct HTTPError: Error, LocalizedError {
         public var status: Int
@@ -33,7 +33,7 @@ public actor FeedClient {
         cfg.timeoutIntervalForRequest = 12
         cfg.httpAdditionalHeaders = ["User-Agent": Self.userAgent, "Accept": "application/json"]
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.httpMaximumConnectionsPerHost = 2
+        cfg.httpMaximumConnectionsPerHost = 4
         session = URLSession(configuration: cfg)
         self.overrideBase = overrideBase
     }

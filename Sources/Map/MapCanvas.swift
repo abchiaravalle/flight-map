@@ -144,7 +144,8 @@ struct MapCanvas: RepresentableBase {
     final class Coordinator: NSObject, MKMapViewDelegate {
         let model: AppModel
         let map = MKMapView()
-        let overlay = PlaneOverlayView(frame: .zero)
+        private(set) lazy var planes = PlaneLayer(map: map, model: model)
+        private var frameTimer: AnyObject?
         private var lastCenterID: UUID?
         private var look: MapLook?
         private var radar: RadarOverlay?
@@ -152,6 +153,8 @@ struct MapCanvas: RepresentableBase {
         private var radarLoadedAt = Date.distantPast
         private var trail: TrailPolyline?
         private var route: RoutePolyline?
+        private var routeBehind: RoutePolyline?
+        private var lastRouteVersion = -1
         private var trailKey = ""
         private var airportsShown: [String: AirportAnnotation] = [:]
         private var timer: Timer?
@@ -168,25 +171,18 @@ struct MapCanvas: RepresentableBase {
             map.showsUserLocation = true
             #if os(iOS)
             map.showsScale = false
-            map.translatesAutoresizingMaskIntoConstraints = false
-            overlay.translatesAutoresizingMaskIntoConstraints = false
             #else
             map.showsZoomControls = false
             map.showsPitchControl = false
-            map.translatesAutoresizingMaskIntoConstraints = false
-            overlay.translatesAutoresizingMaskIntoConstraints = false
             #endif
+            map.translatesAutoresizingMaskIntoConstraints = false
             map.register(AirportPinView.self, forAnnotationViewWithReuseIdentifier: AirportPinView.reuse)
+            map.register(PlaneAnnotationView.self, forAnnotationViewWithReuseIdentifier: PlaneAnnotationView.reuse)
             container.addSubview(map)
-            container.addSubview(overlay)
-            for v in [map, overlay] as [PlatformView] {
-                NSLayoutConstraint.activate([
-                    v.leadingAnchor.constraint(equalTo: container.leadingAnchor), v.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                    v.topAnchor.constraint(equalTo: container.topAnchor), v.bottomAnchor.constraint(equalTo: container.bottomAnchor)])
-            }
-            overlay.map = map
-            overlay.model = model
-            overlay.startLink()
+            NSLayoutConstraint.activate([
+                map.leadingAnchor.constraint(equalTo: container.leadingAnchor), map.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                map.topAnchor.constraint(equalTo: container.topAnchor), map.bottomAnchor.constraint(equalTo: container.bottomAnchor)])
+            startFrames()
             let b = model.visibleBox
             map.setRegion(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: b.center.lat, longitude: b.center.lon),
                                              span: MKCoordinateSpan(latitudeDelta: min(b.latSpan, 150), longitudeDelta: min(b.lonSpan, 300))), animated: false)
@@ -203,6 +199,17 @@ struct MapCanvas: RepresentableBase {
                 MainActor.assumeIsolated { self?.slowUpdate() }
             }
             applyLook()
+            if model.lagTest {
+                // ~40 pt across at the starting zoom; MapKit draws it with the map itself.
+                let c = MKCircle(center: AppModel.lagMarker.coordinate, radius: 2600)
+                c.title = "lagRing"
+                map.addOverlay(c, level: .aboveLabels)
+                // Second marker, a pure-yellow dot placed by MapKit itself as an annotation view (comparison).
+                let ann = MKPointAnnotation()
+                ann.coordinate = AppModel.lagMarker.coordinate
+                ann.subtitle = "lagAnn"
+                map.addAnnotation(ann)
+            }
             #if DEBUG
             if UserDefaults.standard.bool(forKey: "testPan") { startTestPan() }
             #endif
@@ -216,7 +223,13 @@ struct MapCanvas: RepresentableBase {
             if look != model.settings.look { applyLook() }
             if model.selectedHex != lastSelectedHex {
                 lastSelectedHex = model.selectedHex
-                if model.selectedHex != nil { DispatchQueue.main.async { self.keepSelectionVisible() } }
+                // After the card has animated in (0.35 s), slide the map so the plane sits clear of it.
+                if model.selectedHex != nil {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(120))
+                        self.keepSelectionVisible()
+                    }
+                }
             }
             if let req = model.centerRequest, req.id != lastCenterID {
                 lastCenterID = req.id
@@ -256,16 +269,47 @@ struct MapCanvas: RepresentableBase {
         }
         #endif
 
+        /// Every display frame: planes, plus the selected flight's lines the moment its route/path arrives.
+        func frame() {
+            planes.tick()
+            if model.routeVersion != lastRouteVersion || model.selectedHex != lastTrailHex {
+                lastRouteVersion = model.routeVersion
+                lastTrailHex = model.selectedHex
+                updateTrail()
+            }
+        }
+        private var lastTrailHex: String?
+
+        /// Drives plane movement. iOS: a display link; Mac: a 60 Hz main-loop timer (a Mac display link stalls in
+        /// windows that are behind other windows).
+        private func startFrames() {
+            #if os(iOS)
+            let l = CADisplayLink(target: FrameProxy(self), selector: #selector(FrameProxy.tick))
+            l.preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: 60, preferred: 60)
+            l.add(to: .main, forMode: .common)
+            frameTimer = l
+            #else
+            let t = Timer(timeInterval: 1.0 / 60, target: FrameProxy(self), selector: #selector(FrameProxy.tick), userInfo: nil, repeats: true)
+            RunLoop.main.add(t, forMode: .common)
+            frameTimer = t
+            #endif
+        }
+
+        private final class FrameProxy: NSObject {
+            weak var owner: Coordinator?
+            init(_ o: Coordinator) { owner = o }
+            @objc func tick() { MainActor.assumeIsolated { owner?.frame() } }
+        }
+
         /// After a tap, slide the map so the plane sits in the open part of the screen: above the bottom card on a
         /// phone, right of the side panel on iPad/Mac. Doesn't move the map if the plane is already clear.
         private func keepSelectionVisible() {
-            guard let hex = model.selectedHex, var pt = overlay.drawnAt[hex] else { return }
-            let o = overlay.rootOffset
-            pt = CGPoint(x: pt.x + o.x, y: pt.y + o.y)
+            guard let hex = model.selectedHex, let a = model.store.aircraft[hex] else { return }
+            let pt = planes.screenPoint(ofPlane: hex) ?? planes.screenPointOf(model.displayPosition(a, at: Date()).coordinate)
             let w = map.bounds.width, h = map.bounds.height
             let wide = w >= 700
             let safe = wide ? CGRect(x: 430, y: 90, width: max(100, w - 520), height: h - 180)
-                            : CGRect(x: 50, y: 200, width: w - 130, height: max(80, h * 0.5 - 200))
+                            : CGRect(x: 50, y: 210, width: w - 130, height: max(80, h * 0.42 - 210))
             guard !safe.contains(pt) else { return }
             let target = CGPoint(x: safe.midX, y: safe.midY)
             let screenCenter = CGPoint(x: w / 2 + (pt.x - target.x), y: h / 2 + (pt.y - target.y))
@@ -329,7 +373,7 @@ struct MapCanvas: RepresentableBase {
             guard let hex = model.selectedHex else { if trail != nil || route != nil { clearTrail() }; return }
             let pts = model.trail(for: hex)
             let d = model.selectedDetails
-            let key = "\(hex)-\(pts.count)-\(d?.route?.destination?.icao ?? "")-\(d?.routeLooksWrong ?? false)"
+            let key = "\(hex)-\(pts.count)-\(d?.route?.destination?.icao ?? "")-\(d?.route?.origin?.icao ?? "")-\(d?.routeLooksWrong ?? false)"
             if key == trailKey { return }
             trailKey = key
             clearTrail(keepKey: true)
@@ -347,17 +391,28 @@ struct MapCanvas: RepresentableBase {
                 trail = t
             }
             if let a = model.store.aircraft[hex], let dest = d?.route?.destination, d?.routeLooksWrong == false, !a.onGround {
-                let gc = Geo.greatCircle(Geo.Point(lat: a.lat, lon: a.lon), Geo.Point(lat: dest.lat, lon: dest.lon), segments: 48)
-                var coords = gc.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
+                let here = Geo.Point(lat: a.lat, lon: a.lon)
+                // Dotted line ahead to the destination. Until the flown path arrives, a faint line back to the
+                // origin too, so the whole route shows the moment the route is known.
+                let ahead = Geo.greatCircle(here, Geo.Point(lat: dest.lat, lon: dest.lon), segments: 48)
+                var coords = ahead.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
                 let r = RoutePolyline(coordinates: &coords, count: coords.count)
                 map.addOverlay(r, level: .aboveRoads)
                 route = r
+                if pts.count < 2, let o = d?.route?.origin {
+                    var back = Geo.greatCircle(Geo.Point(lat: o.lat, lon: o.lon), here, segments: 48).map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
+                    let b = RoutePolyline(coordinates: &back, count: back.count)
+                    b.title = "behind"
+                    map.addOverlay(b, level: .aboveRoads)
+                    routeBehind = b
+                }
             }
         }
 
         private func clearTrail(keepKey: Bool = false) {
             if let t = trail { map.removeOverlay(t); trail = nil }
             if let r = route { map.removeOverlay(r); route = nil }
+            if let b = routeBehind { map.removeOverlay(b); routeBehind = nil }
             if !keepKey { trailKey = "" }
         }
 
@@ -397,23 +452,24 @@ struct MapCanvas: RepresentableBase {
 
         #if os(iOS)
         @objc func tapped(_ g: UITapGestureRecognizer) {
-            let p = g.location(in: overlay)
-            handleTap(at: p, hitAirport: map.hitTest(g.location(in: map), with: nil) is AirportPinView)
+            let p = g.location(in: map)
+            handleTap(at: p, hit: map.hitTest(p, with: nil))
         }
         #else
         @objc func clicked(_ g: NSClickGestureRecognizer) {
             let pm = g.location(in: map)
-            let p = CGPoint(x: pm.x, y: map.bounds.height - pm.y)
-            handleTap(at: p, hitAirport: map.hitTest(pm) is AirportPinView)
+            let p = map.isFlipped ? pm : CGPoint(x: pm.x, y: map.bounds.height - pm.y)
+            handleTap(at: p, hit: map.hitTest(pm))
         }
         #endif
 
-        private func handleTap(at p: CGPoint, hitAirport: Bool) {
-            if let hex = overlay.plane(near: p) { model.select(hex); return }
-            if hitAirport { return }   // the annotation's own selection handles it
-            if model.selectedHex != nil || model.selectedAirport != nil {
-                model.select(nil)
-            }
+        /// Plane and airport pins handle their own taps (didSelect). A tap near a small plane still picks it;
+        /// a tap on empty map clears the selection.
+        private func handleTap(at p: CGPoint, hit: PlatformView?) {
+            var v = hit
+            while let x = v { if x is PlaneAnnotationView || x is AirportPinView { return }; v = x.superview }
+            if let hex = planes.plane(near: p) { model.select(hex); return }
+            if model.selectedHex != nil || model.selectedAirport != nil { model.select(nil) }
         }
 
         // MARK: MKMapViewDelegate
@@ -423,7 +479,8 @@ struct MapCanvas: RepresentableBase {
         }
         #if os(iOS)
         nonisolated func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
-            MainActor.assumeIsolated { overlay.mapMoved() }
+            // Zoom changes restyle planes (size, labels); plain pans need nothing, MapKit moves the pins.
+            MainActor.assumeIsolated { planes.tick() }
         }
         #endif
 
@@ -432,7 +489,8 @@ struct MapCanvas: RepresentableBase {
             let box = GeoBox(center: Geo.Point(lat: r.center.latitude, lon: r.center.longitude),
                              latSpan: r.span.latitudeDelta, lonSpan: r.span.longitudeDelta)
             model.viewChanged(box)
-            overlay.render()
+            planes.regionDirty = true
+            planes.tick()
             updateAirports()
         }
 
@@ -444,6 +502,27 @@ struct MapCanvas: RepresentableBase {
 
         nonisolated func mapView(_ mapView: MKMapView, viewFor annotation: any MKAnnotation) -> MKAnnotationView? {
             MainActor.assumeIsolated {
+                if let p = annotation as? MKPointAnnotation, p.subtitle == "lagAnn" {
+                    // Hollow pure-yellow ring, 70 pt across: wider than the plane, so the plane never hides it.
+                    let v = MKAnnotationView(annotation: p, reuseIdentifier: "lagAnn")
+                    v.frame = CGRect(x: 0, y: 0, width: 70, height: 70)
+                    #if os(iOS)
+                    v.backgroundColor = .clear
+                    v.layer.cornerRadius = 35
+                    v.layer.borderWidth = 4
+                    v.layer.borderColor = UIColor(red: 1, green: 1, blue: 0, alpha: 1).cgColor
+                    #endif
+                    v.zPriority = .min
+                    v.canShowCallout = false
+                    v.displayPriority = .required
+                    v.collisionMode = .none
+                    return v
+                }
+                if let pa = annotation as? PlaneAnnotation {
+                    let v = mapView.dequeueReusableAnnotationView(withIdentifier: PlaneAnnotationView.reuse, for: pa) as! PlaneAnnotationView
+                    if let a = model.store.aircraft[pa.hex] { planes.style(v, hex: pa.hex, a: a, date: Date(), selected: model.selectedHex) }
+                    return v
+                }
                 guard let a = annotation as? AirportAnnotation else { return nil }
                 let v = mapView.dequeueReusableAnnotationView(withIdentifier: AirportPinView.reuse, for: a) as! AirportPinView
                 v.configure(a.airport, selected: model.selectedAirport?.icao == a.airport.icao)
@@ -455,6 +534,7 @@ struct MapCanvas: RepresentableBase {
             MainActor.assumeIsolated {
                 guard let annotation = view.annotation else { return }
                 if let a = annotation as? AirportAnnotation { model.selectAirport(a.airport) }
+                if let p = annotation as? PlaneAnnotation { model.select(p.hex) }
                 mapView.deselectAnnotation(annotation, animated: false)
             }
         }
@@ -470,9 +550,16 @@ struct MapCanvas: RepresentableBase {
                     r.lineWidth = 3.5; r.lineCap = .round; r.lineJoin = .round
                     return r
                 }
+                if let c = overlay as? MKCircle, c.title == "lagRing" {
+                    let r = MKCircleRenderer(circle: c)
+                    r.strokeColor = PlatformColor(red: 1, green: 0, blue: 1, alpha: 1)
+                    r.fillColor = .clear
+                    r.lineWidth = 3
+                    return r
+                }
                 if let rt = overlay as? RoutePolyline {
                     let r = MKPolylineRenderer(polyline: rt)
-                    r.strokeColor = PlatformColor(white: 1, alpha: 0.55)
+                    r.strokeColor = PlatformColor(white: 1, alpha: rt.title == "behind" ? 0.3 : 0.55)
                     r.lineWidth = 2; r.lineDashPattern = [2, 6]; r.lineCap = .round
                     return r
                 }
