@@ -1,0 +1,111 @@
+name: FlightMap
+options:
+  bundleIdPrefix: studio.amplifi.apps
+  deploymentTarget:
+    iOS: "26.0"
+    macOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: 9V2BAER3Y9
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    GENERATE_INFOPLIST_FILE: YES
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    INFOPLIST_KEY_CFBundleDisplayName: "Flight Map"
+    INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.travel
+    INFOPLIST_KEY_NSHumanReadableCopyright: "Open source (MIT). Flight data: adsb.fi, adsb.lol (ODbL), OpenSky Network."
+    INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: "Your location stays on this device. It's used to center the map on you and list the planes overhead."
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  FlightMap:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+        excludes: ["Mac/**"]
+    settings:
+      base:
+        PRODUCT_NAME: FlightMap
+        PRODUCT_BUNDLE_IDENTIFIER: studio.amplifi.apps.flightmap
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+    info:
+      path: Support/Info.plist
+      properties:
+        CFBundleDisplayName: Flight Map
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {}
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+  FlightMapMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources
+    entitlements:
+      path: Support/FlightMap-Mac.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.personal-information.location: true
+    settings:
+      base:
+        PRODUCT_NAME: "Flight Map"
+        PRODUCT_BUNDLE_IDENTIFIER: studio.amplifi.apps.flightmap
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS: Support/FlightMap-Mac.entitlements
+        COMBINE_HIDPI_IMAGES: YES
+      configs:
+        Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: studio.amplifi.apps.flightmap.macdebug
+    info:
+      path: Support/Info-Mac.plist
+      properties:
+        ITSAppUsesNonExemptEncryption: false
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+  FlightCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Sources/Core
+      - path: Tests
+        excludes: ["Fixtures/**"]
+      - path: Tests/Fixtures
+        buildPhase: resources
+      - path: Sources/Resources/airports.json
+        buildPhase: resources
+      - path: Sources/Resources/airlines.json
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: studio.amplifi.apps.flightmap.coretests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+schemes:
+  FlightMap:
+    build:
+      targets:
+        FlightMap: all
+    test:
+      targets: []
+  FlightMapMac:
+    build:
+      targets:
+        FlightMapMac: all
+    run:
+      config: Debug
+  FlightCoreTests:
+    build:
+      targets:
+        FlightCoreTests: [test]
+    test:
+      targets:
+        - FlightCoreTests
