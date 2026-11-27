@@ -1,0 +1,40 @@
+{
+ "response": {
+  "flightroute": {
+   "callsign": "TST500",
+   "callsign_icao": "TST500",
+   "callsign_iata": "DL500",
+   "airline": {
+    "name": "Delta Air Lines",
+    "icao": "DAL",
+    "iata": "DL",
+    "country": "United States",
+    "country_iso": "US",
+    "callsign": "DELTA"
+   },
+   "origin": {
+    "country_iso_name": "US",
+    "country_name": "United States",
+    "elevation": 1026,
+    "iata_code": "ATL",
+    "icao_code": "KATL",
+    "latitude": 33.6367,
+    "longitude": -84.4281,
+    "municipality": "Atlanta",
+    "name": "Hartsfield Jackson Atlanta International Airport"
+   },
+   "destination": {
+    "country_iso_name": "US",
+    "country_name": "United States",
+    "elevation": 13,
+    "iata_code": "JFK",
+    "icao_code": "KJFK",
+    "latitude": 40.6394,
+    "longitude": -73.7793,
+    "municipality": "New York",
+    "name": "John F. Kennedy International Airport"
+   }
+  }
+ },
+ "_note": "Made-up sample in the shape of api.adsbdb.com/v0/callsign (airports from OurAirports, public domain). Not real schedule data."
+}

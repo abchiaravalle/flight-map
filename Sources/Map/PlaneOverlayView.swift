@@ -132,7 +132,42 @@ final class PlaneOverlayView: PlatformView {
             guard pt.x > -margin, pt.y > -margin, pt.x < w + margin, pt.y < h + margin else { continue }
             onScreen.append((hex, a, pt))
         }
-        let showLabels = model.settings.showLabels && onScreen.count <= 140
+        // Zoom level from the projection (world = 256 pt at zoom 0): small icons when zoomed out, full size close in.
+        let zoom = 20 + log2(max(proj.sx, 1e-9))
+        let iconScale = CGFloat(min(1, max(0.5, 0.5 + (zoom - 3) * 0.1)))
+        let wantLabels = model.settings.showLabels && zoom >= 5.5
+        // Label priority: selected, emergencies, then the planes nearest the middle of the screen.
+        let mid = CGPoint(x: w / 2, y: h / 2)
+        var labelOrder = onScreen.map { ($0.0, $0.1, $0.2) }
+        if wantLabels {
+            labelOrder.sort { a, b in
+                let pa = a.0 == selected ? 0 : (a.1.emergencyKind != nil ? 1 : 2)
+                let pb = b.0 == selected ? 0 : (b.1.emergencyKind != nil ? 1 : 2)
+                if pa != pb { return pa < pb }
+                return hypot(a.2.x - mid.x, a.2.y - mid.y) < hypot(b.2.x - mid.x, b.2.y - mid.y)
+            }
+        }
+        // Labels avoid each other AND other planes' icons.
+        var placed: [CGRect] = []
+        var labelled = Set<String>()
+        var icons: [(String, CGRect)] = []
+        if wantLabels {
+            icons = onScreen.map { hex, a, pt in
+                let half = PlaneShapes.size(for: a.kind) * iconScale * 0.42
+                return (hex, CGRect(x: pt.x - half, y: pt.y - half, width: half * 2, height: half * 2))
+            }
+        }
+        if wantLabels || selected != nil {
+            for (hex, a, pt) in labelOrder where (wantLabels || hex == selected) && placed.count < 90 {
+                let text = labelString(a, alt: Motion.predictedAltitude(a, at: now), units: model.settings.units)
+                let width = (text as NSString).size(withAttributes: [.font: Self.labelFont]).width + 10
+                let half = PlaneShapes.size(for: a.kind) * iconScale / 2
+                let r = CGRect(x: pt.x - width / 2, y: pt.y + half + 2, width: width, height: 16).insetBy(dx: -3, dy: -2)
+                if hex != selected, placed.contains(where: { $0.intersects(r) }) || icons.contains(where: { $0.0 != hex && $0.1.intersects(r) }) { continue }
+                placed.append(r)
+                labelled.insert(hex)
+            }
+        }
         let sc = scale
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -159,9 +194,10 @@ final class PlaneOverlayView: PlatformView {
             }
             l.position = pt
             let trk = a.trackDeg ?? 0
-            l.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(trk * .pi / 180)))
+            let s = hex == selected ? max(iconScale, 0.85) : iconScale
+            l.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(trk * .pi / 180)).scaledBy(x: s, y: s))
             drawn[hex] = pt
-            if showLabels || hex == selected {
+            if labelled.contains(hex) {
                 let text = labelString(a, alt: alt, units: model.settings.units)
                 let t: CATextLayer
                 if let existing = labelsByHex[hex] { t = existing } else {
@@ -175,7 +211,7 @@ final class PlaneOverlayView: PlatformView {
                 }
                 t.isHidden = false
                 t.zPosition = l.zPosition + 0.5
-                t.position = CGPoint(x: pt.x, y: pt.y + l.bounds.height / 2 + 6)
+                t.position = CGPoint(x: pt.x, y: pt.y + PlaneShapes.size(for: kind) * iconScale / 2 + 10)
             } else if let t = labelsByHex[hex] {
                 t.isHidden = true
             }

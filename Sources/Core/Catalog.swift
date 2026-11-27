@@ -228,6 +228,6 @@ public struct Units: Codable, Equatable, Sendable {
         guard let fpm, abs(fpm) >= 64 else { return "Level" }
         let arrow = fpm > 0 ? "↑" : "↓"
         if altitude == .meters { return "\(arrow) \(String(format: "%.1f", abs(Double(fpm)) * 0.00508)) m/s" }
-        return "\(arrow) \(Self.grouped(abs(fpm))) ft/min"
+        return "\(arrow) \(Self.grouped(abs(fpm))) fpm"
     }
 }

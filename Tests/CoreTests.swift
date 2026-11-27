@@ -8,37 +8,26 @@ final class DecoderTests: XCTestCase {
         return try Data(contentsOf: url)
     }
 
-    func testAdsbFiV3() throws {
-        let now = Date(timeIntervalSince1970: 1_795_745_482)
-        let r = try FeedDecoder.readsb(try fixture("adsbfi_v3_point"), feed: .adsbfi, fetchedAt: now)
-        XCTAssertEqual(r.aircraft.count, 89)   // 95 minus 6 owners who opted out of tracking (LADD)
-        let dal = try XCTUnwrap(r.aircraft.first { $0.hex == "a69f90" })
-        XCTAssertEqual(dal.callsign, "DAL500")           // trailing spaces trimmed
-        XCTAssertEqual(dal.registration, "N526DN")
-        XCTAssertEqual(dal.typeCode, "A359")
-        XCTAssertEqual(dal.altitudeFt, 40000)
-        XCTAssertEqual(dal.kind, .heavy)
+    func testReadsbSnapshot() throws {
+        let now = Date(timeIntervalSince1970: 1_795_747_333)
+        let r = try FeedDecoder.readsb(try fixture("adsblol_point_atl"), feed: .adsblol, fetchedAt: now)
+        XCTAssertEqual(r.aircraft.count, 107)   // 114 minus 7 whose owners opted out of tracking
+        let dal = try XCTUnwrap(r.aircraft.first { $0.hex == "a45051" })
+        XCTAssertEqual(dal.callsign, "DAL2948")          // trailing spaces trimmed
+        XCTAssertEqual(dal.registration, "N3771K")
+        XCTAssertEqual(dal.typeCode, "B738")
+        XCTAssertEqual(dal.altitudeFt, 30400)
+        XCTAssertEqual(dal.kind, .jet)
         XCTAssertFalse(dal.onGround)
         XCTAssertEqual(dal.positionSource, .adsb)
-        XCTAssertEqual(dal.trackDeg ?? 0, 285.98, accuracy: 0.01)
-        XCTAssertEqual(dal.positionTime.timeIntervalSince(now), -0.386, accuracy: 0.01)
+        XCTAssertEqual(dal.feed, .adsblol)
+        XCTAssertEqual(dal.trackDeg ?? 0, 348.43, accuracy: 0.01)
+        XCTAssertEqual(dal.positionTime.timeIntervalSince(now), -0.5, accuracy: 0.01)
         // "alt_baro": "ground" -> on the ground with no altitude
         let ground = r.aircraft.filter(\.onGround)
-        XCTAssertEqual(ground.count, ground.count)
-        XCTAssertGreaterThan(ground.count, 5)
+        XCTAssertEqual(ground.count, 18)
         XCTAssertTrue(ground.allSatisfy { $0.altitudeFt == nil })
-    }
-
-    func testAdsbLol() throws {
-        let r = try FeedDecoder.readsb(try fixture("adsblol_point"), feed: .adsblol)
-        XCTAssertEqual(r.aircraft.count, 4)
-        XCTAssertTrue(r.aircraft.allSatisfy { $0.feed == .adsblol })
-        XCTAssertEqual(r.aircraft.first?.callsign, "TSC107")
-    }
-
-    func testAdsbFiCallsignLookup() throws {
-        let r = try FeedDecoder.readsb(try fixture("adsbfi_v2_callsign"), feed: .adsbfi)
-        XCTAssertEqual(r.aircraft.map(\.hex), ["a69f90"])
+        XCTAssertEqual(r.serverTime?.timeIntervalSince1970 ?? 0, 1_795_747_333.02, accuracy: 0.01)
     }
 
     func testEmptyAndJunk() throws {
@@ -52,7 +41,7 @@ final class DecoderTests: XCTestCase {
 
     /// Aircraft whose owners opted out (FAA LADD = dbFlags 8, privacy ICAO address = 4) never appear.
     func testPrivacyOptOutsAreDropped() throws {
-        let d = try fixture("adsbfi_v3_point")
+        let d = try fixture("adsblol_point_atl")
         let raw = try XCTUnwrap(try JSONSerialization.jsonObject(with: d) as? [String: Any])
         let rows = try XCTUnwrap(raw["ac"] as? [[String: Any]])
         let flagged = rows.filter { (($0["dbFlags"] as? Int) ?? 0) & 12 != 0 }.compactMap { $0["hex"] as? String }
@@ -64,17 +53,18 @@ final class DecoderTests: XCTestCase {
     }
 
     func testRoutePhotoTrackMetar() throws {
-        let route = try XCTUnwrap(DetailDecoder.route(try fixture("adsbdb_callsign")))
-        XCTAssertEqual(route.callsign, "DAL500")
+        let route = try XCTUnwrap(DetailDecoder.route(try fixture("route_sample")))
+        XCTAssertEqual(route.callsign, "TST500")
         XCTAssertEqual(route.iataFlight, "DL500")
         XCTAssertEqual(route.airlineName, "Delta Air Lines")
-        XCTAssertNotNil(route.origin)
-        XCTAssertNotNil(route.destination)
+        XCTAssertEqual(route.origin?.iata, "ATL")
+        XCTAssertEqual(route.destination?.icao, "KJFK")
         XCTAssertNil(DetailDecoder.route(#"{"response":"unknown callsign"}"#.data(using: .utf8)!))
 
         let photo = try XCTUnwrap(DetailDecoder.photo(try fixture("planespotters")))
-        XCTAssertTrue(photo.thumbnail.absoluteString.hasPrefix("https://t.plnspttrs.net/"))
-        XCTAssertNotNil(photo.photographer)
+        XCTAssertTrue(photo.thumbnail.absoluteString.hasSuffix("_280.jpg"), "prefers the large thumbnail")
+        XCTAssertEqual(photo.photographer, "Thomas Noack")
+        XCTAssertEqual(photo.link?.host, "www.planespotters.net")
         XCTAssertNil(DetailDecoder.photo(#"{"photos":[]}"#.data(using: .utf8)!))
 
         // Full trace holds several days of legs; only the current flight (last leg-start flag) is kept.
@@ -369,7 +359,7 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(u.altitudeShort(4500, onGround: false), "4.5k")
         XCTAssertEqual(u.altitudeShort(nil, onGround: true), "GND")
         XCTAssertEqual(u.speed(494.2), "494 kt")
-        XCTAssertEqual(u.verticalRate(-1024), "↓ 1,024 ft/min")
+        XCTAssertEqual(u.verticalRate(-1024), "↓ 1,024 fpm")
         XCTAssertEqual(u.verticalRate(20), "Level")
         u.altitude = .meters; u.speed = .kmh; u.distance = .km
         XCTAssertEqual(u.altitude(37000), "11,278 m")
@@ -378,5 +368,24 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(PlaneKind.classify(category: "A3", typeCode: "DH8D", onGround: false), .turboprop)
         XCTAssertEqual(PlaneKind.classify(category: "A7", typeCode: "EC35", onGround: false), .helicopter)
         XCTAssertEqual(PlaneKind.classify(category: "A1", typeCode: "C172", onGround: false), .light)
+    }
+}
+
+
+final class RouteCheckTests: XCTestCase {
+    // Real planes over north Georgia (adsb.lol, 2026-11-26 21:42 ET) checked against their published routes.
+    let atl = Geo.Point(lat: 33.6367, lon: -84.4281)
+    func ap(_ lat: Double, _ lon: Double) -> Geo.Point { Geo.Point(lat: lat, lon: lon) }
+
+    func testRealRoutes() {
+        // DAL2948 ATL -> GRB: 3 nm off the line, heading for Green Bay. Shown.
+        XCTAssertTrue(RouteCheck.fits(plane: ap(34.82, -84.73), trackDeg: 345, onGround: false, origin: atl, destination: ap(44.4851, -88.1296)))
+        // DAL2388 listed as SEA -> LAS while over Georgia: hidden.
+        XCTAssertFalse(RouteCheck.fits(plane: ap(34.6, -84.2), trackDeg: 20, onGround: false, origin: ap(47.449, -122.309), destination: ap(36.08, -115.152)))
+        // Right place, wrong direction (flying away from the destination): hidden.
+        XCTAssertFalse(RouteCheck.fits(plane: ap(35.5, -82.0), trackDeg: 200, onGround: false, origin: atl, destination: ap(39.8719, -75.2411)))
+        // Parked at the origin gate: shown. Parked somewhere else entirely: hidden.
+        XCTAssertTrue(RouteCheck.fits(plane: ap(33.64, -84.43), trackDeg: nil, onGround: true, origin: atl, destination: ap(39.8719, -75.2411)))
+        XCTAssertFalse(RouteCheck.fits(plane: ap(41.97, -87.9), trackDeg: nil, onGround: true, origin: atl, destination: ap(39.8719, -75.2411)))
     }
 }

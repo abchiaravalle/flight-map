@@ -46,6 +46,7 @@ enum Theme {
 struct RootView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.horizontalSizeClass) private var hSize
+    @Environment(\.scenePhase) private var scenePhase
     @FocusState private var searchFocused: Bool
 
     private var wide: Bool {
@@ -64,6 +65,7 @@ struct RootView: View {
                 .accessibilityIdentifier("map")
 
             if wide { wideChrome } else { phoneChrome }
+            CreditsLine()
         }
         .preferredColorScheme(model.settings.look == .light ? .light : (model.settings.look == .system ? nil : .dark))
         .tint(Theme.accent)
@@ -71,6 +73,10 @@ struct RootView: View {
         .sheet(isPresented: $model.showingSettings) { SettingsView().environment(model).presentationDetents([.large]) }
         .sheet(isPresented: $model.showingOverhead) { OverheadView().environment(model).presentationDetents([.medium, .large]) }
         .onAppear { model.start() }
+        // Only ask the networks for planes while someone is looking (good citizen: no background polling).
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { model.stop() } else if phase == .active { model.start() }
+        }
         .onChange(of: searchFocused) { _, f in if f { model.showingSearch = true } }
     }
 
@@ -97,7 +103,7 @@ struct RootView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.bottom, 6)
+        .padding(.bottom, 30)   // keeps Apple's map credit ("Maps" logo + Legal) visible underneath
         .animation(.spring(duration: 0.35), value: model.selectedHex)
         .animation(.spring(duration: 0.35), value: model.selectedAirport)
         .animation(.spring(duration: 0.3), value: model.showingSearch)
@@ -117,7 +123,7 @@ struct RootView: View {
                     AirportCard(airport: a, compact: false)
                 }
                 Spacer(minLength: 0)
-                AltitudeLegend()
+                AltitudeLegend().padding(.bottom, 26)   // Apple's map credit sits under it
             }
             .frame(width: 380)
             .animation(.spring(duration: 0.35), value: model.selectedHex)
@@ -278,5 +284,35 @@ struct ControlColumn: View {
             .frame(width: 46, height: 46)
             .contentShape(.circle)
             .glassEffect(.regular.interactive(), in: .circle)
+    }
+}
+
+
+/// Small source credit on the map itself (adsb.fi asks for a visible credit with a link; RainViewer too while radar
+/// is on). Sits bottom-right, opposite Apple's own map credit.
+struct CreditsLine: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 6) {
+                Spacer()
+                Link("adsb.fi", destination: URL(string: "https://adsb.fi")!)
+                Text("·")
+                Link("adsb.lol", destination: URL(string: "https://adsb.lol")!)
+                if model.settings.showRadar {
+                    Text("·")
+                    Link("Radar: RainViewer", destination: URL(string: "https://www.rainviewer.com")!)
+                }
+            }
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.white.opacity(0.75))
+            .shadow(color: .black.opacity(0.7), radius: 2)
+            .padding(.trailing, 14)
+            .padding(.bottom, 4)
+        }
+        .ignoresSafeArea(.container, edges: .bottom)
+        .padding(.bottom, 10)
+        .allowsHitTesting(true)
     }
 }

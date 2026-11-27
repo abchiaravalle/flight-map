@@ -118,10 +118,28 @@ final class AppModel {
         let base = d.string(forKey: "feedBase").flatMap(URL.init(string:))
         client = FeedClient(overrideBase: base)
         if sampleMode { settings = Settings() }
-        if let saved = d.string(forKey: "lastView"), !sampleMode {
+        visibleBox = Self.startingView(sample: sampleMode)
+        if let saved = d.string(forKey: "lastView"), !sampleMode, d.string(forKey: "view") == nil {
             let p = saved.split(separator: ",").compactMap { Double($0) }
             if p.count == 3 { visibleBox = GeoBox(center: Geo.Point(lat: p[0], lon: p[1]), latSpan: p[2], lonSpan: p[2]) }
         }
+    }
+
+    /// First view: `-view lat,lon,span` (tests), the sample area, or a guess from the phone's region
+    /// (the whole lower 48 in the US, the country's busiest airport elsewhere). Location is only asked on tap.
+    static func startingView(sample: Bool) -> GeoBox {
+        if let v = UserDefaults.standard.string(forKey: "view") {
+            let p = v.split(separator: ",").compactMap { Double($0) }
+            if p.count == 3 { return GeoBox(center: Geo.Point(lat: p[0], lon: p[1]), latSpan: p[2], lonSpan: p[2]) }
+        }
+        if sample { return GeoBox(center: Geo.Point(lat: 34.0, lon: -84.4), latSpan: 3.2, lonSpan: 3.2) }
+        let region = Locale.current.region?.identifier ?? "US"
+        if region == "US" { return GeoBox(center: Geo.Point(lat: 37.5, lon: -96), latSpan: 24, lonSpan: 24) }
+        let cat = Catalog.bundled()
+        if let a = cat.airports.filter({ $0.country == region && $0.isMajor }).max(by: { $0.longestRunwayFt < $1.longestRunwayFt }) {
+            return GeoBox(center: Geo.Point(lat: a.lat, lon: a.lon), latSpan: 6, lonSpan: 6)
+        }
+        return GeoBox(center: Geo.Point(lat: 48, lon: 8), latSpan: 20, lonSpan: 20)
     }
 
     var selected: Aircraft? { selectedHex.flatMap { store.aircraft[$0] } }
@@ -261,15 +279,10 @@ final class AppModel {
         details[hex]?.routeLooksWrong = route.map { !routeFits($0, hex: hex) } ?? false
     }
 
-    /// Callsign routes are published schedules; some callsigns get reused. If the plane is far off the
-    /// origin -> destination line, don't show that route as fact.
     func routeFits(_ r: FlightRoute, hex: String) -> Bool {
         guard let a = store.aircraft[hex], let o = r.origin, let d = r.destination else { return true }
-        let p = Geo.Point(lat: a.lat, lon: a.lon)
-        let op = Geo.Point(lat: o.lat, lon: o.lon), dp = Geo.Point(lat: d.lat, lon: d.lon)
-        let total = Geo.distanceNM(op, dp)
-        let off = Geo.trackOffsets(of: p, from: op, to: dp)
-        return abs(off.cross) < max(150, total * 0.25) && off.along > -150 && off.along < total + 150
+        return RouteCheck.fits(plane: Geo.Point(lat: a.lat, lon: a.lon), trackDeg: a.trackDeg, onGround: a.onGround,
+                               origin: Geo.Point(lat: o.lat, lon: o.lon), destination: Geo.Point(lat: d.lat, lon: d.lon))
     }
 
     private func loadPhoto(hex: String, registration: String?) async {
@@ -440,15 +453,15 @@ final class AppModel {
         if let u = Bundle.main.url(forResource: "sample_route", withExtension: "json"), let data = try? Data(contentsOf: u),
            let r = DetailDecoder.route(data), r.callsign == a.callsign {
             d.route = r
-        }
-        // A made-up departure path: a straight line back along the track.
-        if let trk = a.trackDeg, let gs = a.groundSpeedKt {
-            let start = Date().addingTimeInterval(-1800)
-            d.track = (0..<30).map { i in
-                let back = Double(30 - i) * gs / 60
-                let p = Geo.destination(Geo.Point(lat: a.lat, lon: a.lon), bearingDeg: trk + 180, distanceNM: back)
-                return TrackPoint(time: start.addingTimeInterval(Double(i) * 60), lat: p.lat, lon: p.lon,
-                                  altitudeFt: min(a.altitudeFt ?? 0, 2000 + i * 1500), onGround: false)
+            d.routeLooksWrong = !routeFits(r, hex: hex)
+            // The real path this plane flew (adsb.lol), shifted so it ends where the sample plane is now.
+            if let tu = Bundle.main.url(forResource: "sample_trace", withExtension: "json"), let td = try? Data(contentsOf: tu) {
+                var pts = DetailDecoder.trace(td)
+                if let last = pts.last {
+                    let shift = Date().timeIntervalSince(last.time) - 5
+                    pts = pts.map { var p = $0; p.time = p.time.addingTimeInterval(shift); return p }
+                }
+                d.track = pts
             }
         }
         details[hex] = d

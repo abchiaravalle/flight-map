@@ -1,4 +1,5 @@
 import Foundation
+import CoreLocation
 
 /// Great-circle math on a sphere (good to well under 0.5% for anything this app draws).
 public enum Geo {
@@ -10,6 +11,7 @@ public enum Geo {
         public var lat: Double
         public var lon: Double
         public init(lat: Double, lon: Double) { self.lat = lat; self.lon = lon }
+        public var coordinate: CLLocationCoordinate2D { .init(latitude: lat, longitude: lon) }
     }
 
     /// Distance in nautical miles.
@@ -219,5 +221,28 @@ public enum Motion {
             let w = k * k * (3 - 2 * k)   // smoothstep: eases out
             return Geo.Point(lat: p.lat + dLat * w, lon: Geo.normalizeLon(p.lon + dLon * w))
         }
+    }
+}
+
+
+/// Published routes come from schedules keyed by flight number, and flight numbers get reused, so roughly half the
+/// routes returned for planes in the air don't match the plane (2026-11-26 sample: a plane over Georgia listed as
+/// Seattle to Las Vegas). Only show a route when the plane is near the line between the airports AND, away from
+/// either airport, flying roughly toward the destination.
+public enum RouteCheck {
+    public static func fits(plane p: Geo.Point, trackDeg: Double?, onGround: Bool, origin o: Geo.Point, destination d: Geo.Point) -> Bool {
+        let total = Geo.distanceNM(o, d)
+        guard total > 20 else { return false }
+        let off = Geo.trackOffsets(of: p, from: o, to: d)
+        let crossLimit = max(100, min(total * 0.12, 450))
+        guard abs(off.cross) <= crossLimit, off.along > -100, off.along < total + 100 else { return false }
+        if onGround { return Geo.distanceNM(p, o) < 15 || Geo.distanceNM(p, d) < 15 }
+        let toDest = Geo.distanceNM(p, d), fromOrigin = Geo.distanceNM(p, o)
+        if let trk = trackDeg, toDest > 80, fromOrigin > 80 {
+            let want = Geo.bearing(p, d)
+            let diff = abs(((trk - want) + 540).truncatingRemainder(dividingBy: 360) - 180)
+            if diff > 75 { return false }
+        }
+        return true
     }
 }

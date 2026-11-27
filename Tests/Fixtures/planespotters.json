@@ -1,1 +1,24 @@
-{"photos":[{"id":"1968550","thumbnail":{"src":"https:\/\/t.plnspttrs.net\/45360\/1968550_c9d30e4ccf_t.jpg","size":{"width":200,"height":113}},"thumbnail_large":{"src":"https:\/\/t.plnspttrs.net\/45360\/1968550_c9d30e4ccf_280.jpg","size":{"width":498,"height":280}},"link":"https:\/\/www.planespotters.net\/photo\/1968550\/n526dn-delta-air-lines-airbus-a350-941?utm_source=api","photographer":"Cary Aviation"}]}
+{
+ "_note": "Shape from planespotters.net/photo/api docs (their published example). Not a real API capture.",
+ "photos": [
+  {
+   "id": "000001",
+   "thumbnail": {
+    "src": "https://cdn.planespotters.net/33130/b-hoy-cathay-pacific-boeing-747-467_PlanespottersNet_000001_63e19431c7_t.jpg",
+    "size": {
+     "width": 200,
+     "height": 133
+    }
+   },
+   "thumbnail_large": {
+    "src": "https://cdn.planespotters.net/33130/b-hoy-cathay-pacific-boeing-747-467_PlanespottersNet_000001_63e19431c7_280.jpg",
+    "size": {
+     "width": 420,
+     "height": 280
+    }
+   },
+   "link": "https://www.planespotters.net/photo/000001/b-hoy-cathay-pacific-boeing-747-467",
+   "photographer": "Thomas Noack"
+  }
+ ]
+}

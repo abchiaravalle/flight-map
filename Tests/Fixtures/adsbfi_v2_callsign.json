@@ -1,9 +1,0 @@
-{"ac":[
-{"hex":"a69f90","type":"adsb_icao","flight":"DAL500  ","r":"N526DN","t":"A359","ownOp":"DELTA AIR LINES INC","year":"2024","alt_baro":40000,"alt_geom":40350,"gs":427.6,"track":276.31,"baro_rate":0,"squawk":"2562","emergency":"none","category":"A5","nav_qnh":1013.6,"nav_altitude_mcp":40000,"nav_heading":274.92,"lat":34.568939,"lon":-91.941497,"nic":8,"rc":186,"seen_pos":0.161,"version":2,"nic_baro":1,"nac_p":10,"nac_v":2,"sil":3,"sil_type":"perhour","gva":2,"sda":2,"alert":0,"spi":0,"mlat":[],"tisb":[],"messages":80883,"seen":0.1,"rssi":-15.9}
-]
-,"msg": "No error"
-,"now": 1795746256000
-,"total": 1
-,"ctime": 1795746256000
-,"ptime": 0
-}
