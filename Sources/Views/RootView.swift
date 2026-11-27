@@ -85,7 +85,7 @@ struct RootView: View {
     private var phoneChrome: some View {
         VStack(spacing: 10) {
             topBar
-            if model.showingSearch { SearchResultsView(onDone: { searchFocused = false }).frame(maxHeight: 460) }
+            if model.showingSearch { SearchResultsView(onDone: { searchFocused = false }, maxHeight: 460) }
             HStack(alignment: .top) {
                 StatusPill()
                 Spacer()
@@ -116,7 +116,7 @@ struct RootView: View {
             VStack(alignment: .leading, spacing: 10) {
                 topBar
                 if model.showingSearch {
-                    SearchResultsView(onDone: { searchFocused = false })
+                    SearchResultsView(onDone: { searchFocused = false }, maxHeight: 620)
                 } else if model.selected != nil {
                     FlightCard(compact: false)
                 } else if let a = model.selectedAirport {

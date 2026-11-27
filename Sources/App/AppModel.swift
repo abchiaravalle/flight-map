@@ -157,6 +157,7 @@ final class AppModel {
     func start() {
         guard loop == nil else { return }
         if sampleMode { loadSample(); return }
+        if uiTest { Task { try? await Task.sleep(for: .seconds(6)); applyTestLaunchArgs() } }
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.tick()
@@ -361,14 +362,17 @@ final class AppModel {
         let up = q.uppercased().replacingOccurrences(of: " ", with: "")
         let cs = catalog.callsign(fromFlightNumber: up)
         var r = SearchResults()
+        r.airlines = catalog.searchAirlines(q, limit: 3)
+        // "delta" also finds Delta's planes on the map (by the airline's callsign prefix).
+        let airlinePrefixes = q.count >= 3 ? Set(r.airlines.prefix(1).map(\.icao)) : []
         r.live = store.aircraft.values.filter { a in
-            [a.callsign, a.registration, a.typeCode, a.hex.uppercased(), a.squawk].contains { s in
+            if let c = a.callsign, airlinePrefixes.contains(where: { c.hasPrefix($0) && c.dropFirst(3).first?.isNumber == true }) { return true }
+            return [a.callsign, a.registration, a.typeCode, a.hex.uppercased(), a.squawk].contains { s in
                 guard let s = s?.uppercased() else { return false }
                 return s.hasPrefix(up) || (cs != nil && s == cs)
             }
-        }.sorted { $0.title < $1.title }.prefix(8).map { $0 }
+        }.sorted { ($0.altitudeFt ?? -1) > ($1.altitudeFt ?? -1) }.prefix(8).map { $0 }
         r.airports = catalog.searchAirports(q, near: visibleBox.center, limit: 6)
-        r.airlines = catalog.searchAirlines(q, limit: 3)
         search = r
         guard !sampleMode else { return }
         let intents = SearchIntent.parse(q, catalog: catalog).filter { if case .text = $0 { return false }; return true }
@@ -448,8 +452,25 @@ final class AppModel {
                 self.status.lastUpdate = now
             }
         }
+        applyTestLaunchArgs()
         if let pick = UserDefaults.standard.string(forKey: "select") {
             if let a = store.aircraft.values.first(where: { $0.callsign == pick || $0.hex == pick }) { select(a.hex) }
+        }
+    }
+
+    /// Screenshot/test states (only read with -uiTest YES).
+    func applyTestLaunchArgs() {
+        let d = UserDefaults.standard
+        guard uiTest else { return }
+        if d.bool(forKey: "radar") { settings.showRadar = true }
+        if let look = d.string(forKey: "look").flatMap(MapLook.init(rawValue:)) { settings.look = look }
+        if let code = d.string(forKey: "airport"), let a = catalog.airport(code: code) { selectAirport(a) }
+        if let q = d.string(forKey: "search") { showingSearch = true; searchText = q }
+        switch d.string(forKey: "sheet") {
+        case "settings": showingSettings = true
+        case "filters": showingFilters = true
+        case "overhead": showingOverhead = true
+        default: break
         }
     }
 

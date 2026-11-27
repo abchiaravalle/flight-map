@@ -5,6 +5,8 @@ import SwiftUI
 struct SearchResultsView: View {
     @Environment(AppModel.self) private var model
     let onDone: () -> Void
+    var maxHeight: CGFloat = 460
+    @State private var contentHeight: CGFloat = 80
 
     var body: some View {
         let r = model.search
@@ -13,12 +15,15 @@ struct SearchResultsView: View {
                 if model.searchText.trimmingCharacters(in: .whitespaces).count < 2 {
                     hint
                 } else {
+                    // An airline name match ("delta") leads with the airline; codes and numbers lead with planes.
+                    let airlineFirst = r.airlines.first.map { $0.name.lowercased().hasPrefix(model.searchText.lowercased().trimmingCharacters(in: .whitespaces)) } ?? false
+                    if airlineFirst { section("Show only this airline"); ForEach(r.airlines.prefix(1), id: \.icao) { a in airlineRow(a) } }
                     if !r.live.isEmpty { section("On the map") ; ForEach(r.live) { a in planeRow(a, live: true) } }
                     if !r.worldwide.isEmpty { section("Elsewhere in the world"); ForEach(r.worldwide) { a in planeRow(a, live: false) } }
                     if r.lookingUp { HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Looking worldwide…") }
                         .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.vertical, 8) }
                     if !r.airports.isEmpty { section("Airports"); ForEach(r.airports) { a in airportRow(a) } }
-                    if !r.airlines.isEmpty { section("Show only this airline"); ForEach(r.airlines, id: \.icao) { a in airlineRow(a) } }
+                    if !airlineFirst, !r.airlines.isEmpty { section("Show only this airline"); ForEach(r.airlines, id: \.icao) { a in airlineRow(a) } }
                     if r.isEmpty && !r.lookingUp {
                         Text("Nothing flying matches “\(model.searchText)” right now.")
                             .font(.subheadline).foregroundStyle(.secondary).padding(12)
@@ -26,8 +31,10 @@ struct SearchResultsView: View {
                 }
             }
             .padding(8)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
         }
         .scrollBounceBehavior(.basedOnSize)
+        .frame(height: min(contentHeight, maxHeight))   // hug the results; scroll only past the cap
         .glassEffect(.regular, in: .rect(cornerRadius: Theme.corner))
         .accessibilityIdentifier("searchResults")
     }
@@ -123,11 +130,13 @@ struct AirportCard: View {
                 }
                 .buttonStyle(.glass).buttonBorderShape(.circle).accessibilityLabel("Close")
             }
-            HStack(spacing: 0) {
-                Stat(title: "Nearby in air", value: "\(traffic.air.count)")
-                Stat(title: "On the ground", value: "\(traffic.ground.count)")
-                Stat(title: "Runways", value: airport.runwayCount > 0 ? "\(airport.runwayCount)" : "—")
-                Stat(title: "Elevation", value: model.settings.units.altitude(airport.elevationFt))
+            Grid(alignment: .leading, horizontalSpacing: 14) {
+                GridRow {
+                    Stat(title: "In the air", value: "\(traffic.air.count)")
+                    Stat(title: "On ground", value: "\(traffic.ground.count)")
+                    Stat(title: "Runways", value: airport.runwayCount > 0 ? "\(airport.runwayCount)" : "—")
+                    Stat(title: "Elevation", value: model.settings.units.altitude(airport.elevationFt))
+                }
             }
             if let wx { WeatherRow(wx: wx, units: model.settings.units) }
             if !compact {
