@@ -134,8 +134,11 @@ final class PlaneOverlayView: PlatformView {
         }
         // Zoom level from the projection (world = 256 pt at zoom 0): small icons when zoomed out, full size close in.
         let zoom = 20 + log2(max(proj.sx, 1e-9))
-        let iconScale = CGFloat(min(1, max(0.5, 0.5 + (zoom - 3) * 0.1)))
-        let wantLabels = model.settings.showLabels && zoom >= 5.5
+        let iconScale = CGFloat(min(1, max(0.4, 0.4 + (zoom - 3) * 0.1)))
+        let wantLabels = model.settings.showLabels && zoom >= 6.3
+        let maxLabels = zoom >= 9 ? 60 : (zoom >= 7.5 ? 30 : 16)
+        // Parked planes shrink until you zoom into the airport, so busy airports don't turn into a pile of icons.
+        let groundScale = CGFloat(min(1, max(0.35, (zoom - 7) * 0.16)))
         // Label priority: selected, emergencies, then the planes nearest the middle of the screen.
         let mid = CGPoint(x: w / 2, y: h / 2)
         var labelOrder = onScreen.map { ($0.0, $0.1, $0.2) }
@@ -158,7 +161,8 @@ final class PlaneOverlayView: PlatformView {
             }
         }
         if wantLabels || selected != nil {
-            for (hex, a, pt) in labelOrder where (wantLabels || hex == selected) && placed.count < 90 {
+            for (hex, a, pt) in labelOrder where (wantLabels || hex == selected) && placed.count < maxLabels {
+                if a.onGround && zoom < 10 && hex != selected { continue }
                 let text = labelString(a, alt: Motion.predictedAltitude(a, at: now), units: model.settings.units)
                 let width = (text as NSString).size(withAttributes: [.font: Self.labelFont]).width + 10
                 let half = PlaneShapes.size(for: a.kind) * iconScale / 2
@@ -194,7 +198,8 @@ final class PlaneOverlayView: PlatformView {
             }
             l.position = pt
             let trk = a.trackDeg ?? 0
-            let s = hex == selected ? max(iconScale, 0.85) : iconScale
+            let s = hex == selected ? max(iconScale, 0.85) : iconScale * (a.onGround ? groundScale : 1)
+            if a.onGround && hex != selected && state != .emergency { l.zPosition = -1 }
             l.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(trk * .pi / 180)).scaledBy(x: s, y: s))
             drawn[hex] = pt
             if labelled.contains(hex) {

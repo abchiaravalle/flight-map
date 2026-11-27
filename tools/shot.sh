@@ -17,7 +17,8 @@ $SIMCTL ui "$DEV" appearance dark > /dev/null 2>&1
 $SIMCTL status_bar "$DEV" override --time "9:41" --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3 > /dev/null 2>&1
 $SIMCTL install "$DEV" "$APP"
 $SIMCTL terminate "$DEV" $BID > /dev/null 2>&1
-$SIMCTL launch "$DEV" $BID -uiTest YES "$@" > /dev/null
+LOG="$OUT/$NAME.log"; rm -f "$LOG"
+$SIMCTL launch --stdout="$LOG" --stderr=/dev/null "$DEV" $BID -uiTest YES -fmLog YES "$@" > /dev/null
 sleep "${WAIT:-8}"
 $SIMCTL io "$DEV" screenshot "$OUT/$NAME.png" > /dev/null 2>&1
 [ "${KEEP:-0}" = 1 ] || $SIMCTL terminate "$DEV" $BID > /dev/null 2>&1

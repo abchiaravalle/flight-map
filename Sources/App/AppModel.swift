@@ -105,6 +105,7 @@ final class AppModel {
     // Modes
     let sampleMode: Bool
     let uiTest: Bool
+    @ObservationIgnored let debugLog = UserDefaults.standard.bool(forKey: "fmLog")
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored var requestLog: [FeedSource: Int] = [:]
@@ -193,6 +194,7 @@ final class AppModel {
         planner.willSend(req, now: now)
         guard case .cell(let cell, let feed) = req else { return }
         requestLog[feed, default: 0] += 1
+        if debugLog { print(String(format: "FMLOG %.3f REQ %@ %@ cells=%d", now.timeIntervalSince1970, feed.rawValue, cell.key, cells.count)) }
         do {
             let resp = try await client.get(FeedClient.url(for: req))
             let fetched = Date()
@@ -202,6 +204,7 @@ final class AppModel {
             let result = try FeedDecoder.readsb(resp.data, feed: feed, fetchedAt: fetched)
             planner.succeeded(feed)
             cellPayload[cell.key] = resp.data.count
+            if debugLog { print(String(format: "FMLOG %.3f OK %@ planes=%d bytes=%d store=%d", fetched.timeIntervalSince1970, feed.rawValue, result.aircraft.count, resp.data.count, store.count)) }
             apply(result.aircraft, coverage: .circle(cell), at: fetched)
             status.lastUpdate = fetched
             status.activeFeed = feed
@@ -209,6 +212,7 @@ final class AppModel {
         } catch {
             let http = error as? FeedClient.HTTPError
             planner.failed(feed, status: http?.status, retryAfter: http?.retryAfter, now: Date())
+            if debugLog { print("FMLOG \(Date().timeIntervalSince1970) FAIL \(feed.rawValue) \(http?.status ?? -1) \(error.localizedDescription)") }
             errorLog.append("\(Date()) \(feed.name): \(error.localizedDescription)")
             if errorLog.count > 50 { errorLog.removeFirst(errorLog.count - 50) }
             if status.lastUpdate.map({ Date().timeIntervalSince($0) > 15 }) ?? true {
@@ -301,6 +305,7 @@ final class AppModel {
         guard planner.lolOneOffAllowed(now: Date()) else { details[hex]?.trackChecked = true; return }
         planner.countLol(Date())
         requestLog[.adsblol, default: 0] += 1
+        if debugLog { print("FMLOG \(Date().timeIntervalSince1970) REQ adsblol trace \(hex)") }
         let r = try? await client.get(FeedClient.traceURL(hex))
         if let rem = r?.headers["x-ratelimit-remaining"].flatMap({ Int($0.split(separator: ",").first ?? "") }) { planner.lolRemaining = rem }
         details[hex]?.track = r.map { $0.status == 200 ? DetailDecoder.trace($0.data) : [] } ?? []

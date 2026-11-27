@@ -42,12 +42,14 @@ enum PlaneShapes {
             mirrored([CGPoint(x: 0.08, y: 0.66), CGPoint(x: 0.38, y: 0.68), CGPoint(x: 0.38, y: 0.84), CGPoint(x: 0.08, y: 0.86)])
             p.addRect(CGRect(x: -0.26, y: -0.8, width: 0.52, height: 0.05))
         case .helicopter:
-            p.addEllipse(in: CGRect(x: -0.26, y: -0.62, width: 0.52, height: 0.78))
-            p.addRect(CGRect(x: -0.05, y: 0.1, width: 0.1, height: 0.76))
-            p.addRect(CGRect(x: -0.22, y: 0.78, width: 0.44, height: 0.07))
-            let rotor = CGMutablePath()
-            rotor.addEllipse(in: CGRect(x: -0.94, y: -1.15, width: 1.88, height: 1.88))
-            p.addPath(rotor.copy(strokingWithWidth: 0.07, lineCap: .round, lineJoin: .round, miterLimit: 2))
+            // Cabin, tail boom with a small tail rotor, and two crossed main-rotor blades.
+            p.addEllipse(in: CGRect(x: -0.24, y: -0.58, width: 0.48, height: 0.74))
+            p.addRect(CGRect(x: -0.05, y: 0.1, width: 0.1, height: 0.74))
+            p.addRect(CGRect(x: -0.2, y: 0.78, width: 0.4, height: 0.07))
+            let blades = CGMutablePath()
+            blades.move(to: CGPoint(x: -0.9, y: -0.9)); blades.addLine(to: CGPoint(x: 0.9, y: 0.6))
+            blades.move(to: CGPoint(x: 0.9, y: -0.9)); blades.addLine(to: CGPoint(x: -0.9, y: 0.6))
+            p.addPath(blades.copy(strokingWithWidth: 0.09, lineCap: .round, lineJoin: .round, miterLimit: 2))
         case .glider:
             fuselage(width: 0.07, top: -0.8, bottom: 0.9)
             mirrored([CGPoint(x: 0.06, y: -0.3), CGPoint(x: 1.0, y: -0.24), CGPoint(x: 1.0, y: -0.16), CGPoint(x: 0.06, y: -0.14)])
