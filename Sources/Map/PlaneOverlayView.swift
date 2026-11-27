@@ -22,8 +22,38 @@ final class PlaneOverlayView: PlatformView {
     private var iconKey: [String: String] = [:]
     /// Where each plane was drawn last frame (view coordinates, top-left origin) for tap hit-testing.
     private(set) var drawnAt: [String: CGPoint] = [:]
-    private var frame_ = 0
     private let planesRoot = CALayer()
+    /// Soft pulsing ring under the selected plane so it stands out in a crowd.
+    private lazy var selectionRing: CALayer = {
+        let r = CALayer()
+        r.bounds = CGRect(x: 0, y: 0, width: 54, height: 54)
+        r.cornerRadius = 27
+        r.borderWidth = 2
+        r.borderColor = CGColor(srgbRed: 1, green: 0.84, blue: 0.3, alpha: 0.9)
+        r.backgroundColor = CGColor(srgbRed: 1, green: 0.84, blue: 0.3, alpha: 0.16)
+        r.zPosition = 999
+        r.isHidden = true
+        let pulse = CABasicAnimation(keyPath: "transform.scale")
+        pulse.fromValue = 0.85; pulse.toValue = 1.1; pulse.duration = 1.1
+        pulse.autoreverses = true; pulse.repeatCount = .infinity
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        r.add(pulse, forKey: "pulse")
+        planesRoot.addSublayer(r)
+        return r
+    }()
+    private var layerPool: [CALayer] = []
+    private var lastLabelled = Set<String>()
+    private var lastLabelLayout: CFTimeInterval = 0
+    private var labelSelected: String?
+    private var widthCache: [String: CGFloat] = [:]
+
+    private func labelWidth(_ text: String) -> CGFloat {
+        if let w = widthCache[text] { return w }
+        let w = (text as NSString).size(withAttributes: [.font: Self.labelFont]).width + 10
+        if widthCache.count > 4000 { widthCache.removeAll(keepingCapacity: true) }
+        widthCache[text] = w
+        return w
+    }
 
     #if os(iOS)
     override init(frame: CGRect) {
@@ -55,7 +85,6 @@ final class PlaneOverlayView: PlatformView {
     /// (started earlier, it never fires). Restart it when the window moves to another display.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if model?.debugLog == true { print("FMLOG \(Date().timeIntervalSince1970) OVERLAY window=\(window != nil) id=\(ObjectIdentifier(self).hashValue)") }
         stopLink()
         if window != nil { startLink() }
     }
@@ -91,16 +120,9 @@ final class PlaneOverlayView: PlatformView {
     func startLink() {
         guard timer == nil else { return }
         let proxy = LinkProxy(self)
-        var fired = 0
-        let dbg = model?.debugLog == true
-        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { _ in
-            fired += 1
-            if dbg, fired % 1200 == 1 { print("FMLOG \(Date().timeIntervalSince1970) TICK \(fired) owner=\(proxy.owner != nil)") }
-            proxy.tick()
-        }
+        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { _ in proxy.tick() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
-        if model?.debugLog == true { print("FMLOG \(Date().timeIntervalSince1970) TIMER start id=\(ObjectIdentifier(self).hashValue)") }
     }
     func stopLink() { timer?.invalidate(); timer = nil }
     #endif
@@ -108,7 +130,45 @@ final class PlaneOverlayView: PlatformView {
     private final class LinkProxy: NSObject {
         weak var owner: PlaneOverlayView?
         init(_ o: PlaneOverlayView) { owner = o }
-        @objc func tick() { MainActor.assumeIsolated { owner?.render() } }
+        @objc func tick() { MainActor.assumeIsolated { owner?.tick() } }
+    }
+
+    // MARK: frame scheduling
+    // Only redraw when something changed on screen: the map moved, new data landed, the selection changed, or a
+    // plane has moved far enough (half a point) to see. Zoomed out, planes crawl a fraction of a point per second,
+    // so that's about one redraw a second instead of 60.
+    private var lastRect = MKMapRect.null
+    private var nextDue: CFTimeInterval = 0
+    private var lastRenderAt: CFTimeInterval = 0
+    private var lastFullAt: CFTimeInterval = 0
+    private var lastStoreVersion = -1
+    private var lastSelected: String?
+    private var lastFilterVersion = -1
+    private var settleUntil: CFTimeInterval = 0
+    /// Map rect + scale the plane layers were last laid out for (pans between full layouts just shift the root).
+    private var layoutOrigin = (x: 0.0, y: 0.0, sx: 0.0)
+
+    func tick() {
+        guard let model, let map else { return }
+        let now = CACurrentMediaTime()
+        let r = map.visibleMapRect
+        let moved = !MKMapRectEqualToRect(r, lastRect)
+        let dataChanged = model.storeVersion != lastStoreVersion || model.selectedHex != lastSelected
+            || model.filterVersion != lastFilterVersion
+        // New data only needs smooth frames while a visible correction is still gliding (set by render below).
+        guard moved || dataChanged || now >= nextDue || now < settleUntil else { return }
+        if now - lastRenderAt < 0.004 { return }    // the map's own callback already drew this frame
+        render(mapMoving: moved)
+    }
+
+    /// Called from the map's own per-frame callback while it pans/zooms, so planes move in step with the map.
+    func mapMoved() { render(mapMoving: true) }
+
+    private func setLinkRate(fast: Bool) {
+        #if os(iOS)
+        let r = fast ? CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120) : CAFrameRateRange(minimum: 10, maximum: 60, preferred: 30)
+        if link?.preferredFrameRateRange != r { link?.preferredFrameRateRange = r }
+        #endif
     }
 
     // MARK: projection
@@ -117,6 +177,15 @@ final class PlaneOverlayView: PlatformView {
     /// (exact for a north-up, flat map, which is how this app shows it).
     private struct Projection {
         var originX: Double, originY: Double, sx: Double, sy: Double, worldW: Double, w: Double
+        /// Web Mercator by hand (same numbers as MKMapPoint, measured identical to 1e-6 pt; ~10x cheaper per plane).
+        func point(lat: Double, lon: Double) -> CGPoint {
+            let s = sin(min(max(lat, -85.05112878), 85.05112878) * .pi / 180)
+            var x = (lon + 180) / 360 * worldW
+            let y = (0.5 - log((1 + s) / (1 - s)) / (4 * .pi)) * worldW
+            let viewMid = originX + (w / 2) / sx
+            if x - viewMid > worldW / 2 { x -= worldW } else if viewMid - x > worldW / 2 { x += worldW }
+            return CGPoint(x: (x - originX) * sx, y: (y - originY) * sy)
+        }
         func point(_ c: CLLocationCoordinate2D) -> CGPoint {
             let mp = MKMapPoint(c)
             var x = mp.x
@@ -140,19 +209,38 @@ final class PlaneOverlayView: PlatformView {
 
     // MARK: drawing
 
-    private var renderCalls = 0
-    func render() {
-        renderCalls += 1
-        if model?.debugLog == true, renderCalls % 600 == 1 {
-            print("FMLOG \(Date().timeIntervalSince1970) RENDER id=\(ObjectIdentifier(self).hashValue) calls=\(renderCalls) model=\(model != nil) map=\(map != nil) bounds=\(bounds.size) mapBounds=\(map?.bounds.size ?? .zero) proj=\(projection() != nil) window=\(window != nil)")
-        }
-        guard let model, let proj = projection() else { return }
-        let all = model.store.aircraft
-        // Thin out frames when the screen is crowded (positions barely move between frames anyway).
-        frame_ += 1
-        let skip = all.count > 2500 ? 3 : all.count > 900 ? 2 : 1
-        if frame_ % skip != 0 { return }
+    func render(mapMoving: Bool = false) {
+        let t0 = CACurrentMediaTime()
+        renderBody(mapMoving: mapMoving, now: t0)
+        lastRenderAt = t0
+        Perf.shared.frame(costMs: (CACurrentMediaTime() - t0) * 1000, mapMoving: mapMoving)
+    }
 
+    private func renderBody(mapMoving: Bool, now t0: CFTimeInterval) {
+        guard let model, let map, let proj = projection() else { return }
+        let rect = map.visibleMapRect
+        let zoomChanged = abs(proj.sx - layoutOrigin.sx) > layoutOrigin.sx * 0.0005
+        let dataChanged = model.storeVersion != lastStoreVersion || model.selectedHex != lastSelected
+            || model.filterVersion != lastFilterVersion
+        lastRect = rect
+        // Pure pan between full layouts: shift every plane at once with one transform (exact, and 1 layer change
+        // instead of thousands). A full layout still runs 15 times a second so planes keep flying while you pan.
+        if mapMoving, !zoomChanged, !dataChanged, layoutOrigin.sx > 0, t0 - lastFullAt < 1.0 / 15 {
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            planesRoot.setAffineTransform(CGAffineTransform(translationX: (layoutOrigin.x - proj.originX) * proj.sx,
+                                                            y: (layoutOrigin.y - proj.originY) * proj.sy))
+            CATransaction.commit()
+            setLinkRate(fast: true)
+            Perf.shared.panShifts += 1
+            nextDue = t0 + 0.07          // a full layout right after the pan stops (fresh tap targets)
+            return
+        }
+        lastFullAt = t0
+        lastStoreVersion = model.storeVersion
+        lastSelected = model.selectedHex
+        lastFilterVersion = model.filterVersion
+        layoutOrigin = (proj.originX, proj.originY, proj.sx)
+        let all = model.store.aircraft
         let now = Date()
         let filter = model.settings.filter
         let selected = model.selectedHex
@@ -161,9 +249,16 @@ final class PlaneOverlayView: PlatformView {
         var seen = Set<String>()
         var onScreen: [(String, Aircraft, CGPoint)] = []
         onScreen.reserveCapacity(all.count)
-        for (hex, a) in all where filter.allows(a) || hex == selected {
+        // Rough box check first (cheap), then filter + exact position only for planes that can be on screen.
+        let roughBox = Self.box(of: rect).padded(0.25)
+        let checkFilter = filter.isActive
+        for (hex, a) in all {
+            if hex != selected {
+                if !roughBox.contains(Geo.Point(lat: a.lat, lon: a.lon)) { continue }
+                if checkFilter && !filter.allows(a) { continue }
+            }
             let p = model.displayPosition(a, at: now)
-            let pt = proj.point(CLLocationCoordinate2D(latitude: p.lat, longitude: p.lon))
+            let pt = proj.point(lat: p.lat, lon: p.lon)
             guard pt.x > -margin, pt.y > -margin, pt.x < w + margin, pt.y < h + margin else { continue }
             onScreen.append((hex, a, pt))
         }
@@ -188,18 +283,22 @@ final class PlaneOverlayView: PlatformView {
         // Labels avoid each other AND other planes' icons.
         var placed: [CGRect] = []
         var labelled = Set<String>()
+        let relayoutLabels = zoomChanged || model.selectedHex != labelSelected || t0 - lastLabelLayout > 0.5
         var icons: [(String, CGRect)] = []
-        if wantLabels {
+        if wantLabels && relayoutLabels {
             icons = onScreen.map { hex, a, pt in
                 let half = PlaneShapes.size(for: a.kind) * iconScale * 0.42
                 return (hex, CGRect(x: pt.x - half, y: pt.y - half, width: half * 2, height: half * 2))
             }
         }
-        if wantLabels || selected != nil {
+        if !relayoutLabels {
+            labelled = lastLabelled.filter { all[$0] != nil && (wantLabels || $0 == selected) }
+            if let s = selected, all[s] != nil { labelled.insert(s) }
+        } else if wantLabels || selected != nil {
             for (hex, a, pt) in labelOrder where (wantLabels || hex == selected) && placed.count < maxLabels {
                 if a.onGround && zoom < 10 && hex != selected { continue }
                 let text = labelString(a, alt: Motion.predictedAltitude(a, at: now), units: model.settings.units)
-                let width = (text as NSString).size(withAttributes: [.font: Self.labelFont]).width + 10
+                let width = labelWidth(text)
                 let half = PlaneShapes.size(for: a.kind) * iconScale / 2
                 let r = CGRect(x: pt.x - width / 2, y: pt.y + half + 2, width: width, height: 16).insetBy(dx: -3, dy: -2)
                 if hex != selected, placed.contains(where: { $0.intersects(r) }) || icons.contains(where: { $0.0 != hex && $0.1.intersects(r) }) { continue }
@@ -207,9 +306,11 @@ final class PlaneOverlayView: PlatformView {
                 labelled.insert(hex)
             }
         }
+        if relayoutLabels { lastLabelled = labelled; lastLabelLayout = t0; labelSelected = model.selectedHex }
         let sc = scale
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        planesRoot.setAffineTransform(.identity)
         var drawn: [String: CGPoint] = [:]
         drawn.reserveCapacity(onScreen.count)
         for (hex, a, pt) in onScreen {
@@ -221,7 +322,9 @@ final class PlaneOverlayView: PlatformView {
                 : (a.emergencyKind != nil ? .emergency : (selected != nil ? .dimmed : .normal))
             let key = "\(kind.rawValue)-\(band)-\(state.rawValue)"
             let l: CALayer
-            if let existing = layersByHex[hex] { l = existing } else {
+            if let existing = layersByHex[hex] { l = existing } else if let reused = layerPool.popLast() {
+                l = reused; l.isHidden = false; layersByHex[hex] = l
+            } else {
                 l = CALayer(); l.contentsGravity = .resizeAspect
                 planesRoot.addSublayer(l); layersByHex[hex] = l
             }
@@ -245,8 +348,7 @@ final class PlaneOverlayView: PlatformView {
                 }
                 if labelText[hex] != text {
                     t.string = text
-                    let size = (text as NSString).size(withAttributes: [.font: Self.labelFont])
-                    t.bounds = CGRect(x: 0, y: 0, width: ceil(size.width) + 10, height: 16)
+                    t.bounds = CGRect(x: 0, y: 0, width: ceil(labelWidth(text)), height: 16)
                     labelText[hex] = text
                 }
                 t.isHidden = false
@@ -256,16 +358,41 @@ final class PlaneOverlayView: PlatformView {
                 t.isHidden = true
             }
         }
+        if let sel = selected, let pt = drawn[sel] {
+            selectionRing.isHidden = false
+            selectionRing.position = pt
+        } else {
+            selectionRing.isHidden = true
+        }
         for (hex, l) in layersByHex where !seen.contains(hex) {
-            l.removeFromSuperlayer(); layersByHex[hex] = nil; iconKey[hex] = nil
+            l.isHidden = true; layerPool.append(l); layersByHex[hex] = nil; iconKey[hex] = nil
             labelsByHex[hex]?.removeFromSuperlayer(); labelsByHex[hex] = nil; labelText[hex] = nil
         }
+        if layerPool.count > 400 { layerPool.suffix(layerPool.count - 400).forEach { $0.removeFromSuperlayer() }; layerPool.removeLast(layerPool.count - 400) }
         CATransaction.commit()
         drawnAt = drawn
-        if model.debugLog, frame_ % 120 == 0 {
-            let first = drawn.first.map { "\($0.value)" } ?? "-"
-            print("FMLOG \(Date().timeIntervalSince1970) DRAW all=\(all.count) onscreen=\(onScreen.count) bounds=\(bounds.size) layerBounds=\(String(describing: (layer as CALayer?)?.bounds.size)) sub=\(planesRoot.sublayers?.count ?? 0) first=\(first) sx=\(proj.sx)")
+        Perf.shared.onScreen = onScreen.count
+        // Next redraw when the fastest plane on screen has moved half a point (at least 1/60 s, at most 1 s).
+        let midLat = Self.box(of: rect).center.lat
+        let ptPerNM = MKMapPointsPerMeterAtLatitude(midLat) * 1852 * proj.sx
+        let fastestKt = onScreen.reduce(0.0) { m, x in x.1.onGround ? m : max(m, x.1.groundSpeedKt ?? 0) }
+        let ptPerSec = fastestKt / 3600 * ptPerNM
+        var interval = ptPerSec > 0 ? min(1.0, max(1.0 / 60, 0.5 / ptPerSec)) : 1.0
+        // A fresh fix glides in over 1.6 s; keep frames coming only while some glide is still visibly moving.
+        let nowDate = Date()
+        let ptPerDeg = ptPerNM * 60
+        var gliding = false
+        for (hex, _, _) in onScreen {
+            guard let c = model.corrections[hex] else { continue }
+            let e = nowDate.timeIntervalSince(c.start)
+            guard e >= 0, e < Motion.Correction.blend else { continue }
+            if hypot(c.dLat, c.dLon * cos(midLat * .pi / 180)) * ptPerDeg > 0.75 { gliding = true; break }
         }
+        if gliding { interval = min(interval, 1.0 / 30) }
+        settleUntil = 0
+        nextDue = t0 + interval
+        Perf.shared.interval = interval
+        setLinkRate(fast: mapMoving || interval < 1.0 / 45)
     }
 
     #if os(iOS)
@@ -293,8 +420,19 @@ final class PlaneOverlayView: PlatformView {
         return alt.isEmpty ? a.title : "\(a.title)  \(alt)"
     }
 
+    static func box(of r: MKMapRect) -> GeoBox {
+        let nw = MKMapPoint(x: r.minX, y: r.minY).coordinate, se = MKMapPoint(x: r.maxX, y: r.maxY).coordinate
+        if r.size.width >= MKMapSize.world.width * 0.98 { return GeoBox(south: se.latitude, west: -180, north: nw.latitude, east: 180) }
+        return GeoBox(south: se.latitude, west: nw.longitude, north: nw.latitude, east: se.longitude)
+    }
+
+    /// How far the plane layer is shifted right now (pans move it as one piece between full layouts).
+    var rootOffset: CGPoint { let t = planesRoot.affineTransform(); return CGPoint(x: t.tx, y: t.ty) }
+
     /// Nearest plane to a tap, within 24 pt.
-    func plane(near p: CGPoint) -> String? {
+    func plane(near tap: CGPoint) -> String? {
+        let t = planesRoot.affineTransform()
+        let p = CGPoint(x: tap.x - t.tx, y: tap.y - t.ty)
         var best: (String, CGFloat)?
         for (hex, q) in drawnAt {
             let d = hypot(q.x - p.x, q.y - p.y)

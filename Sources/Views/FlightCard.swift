@@ -12,21 +12,32 @@ struct FlightCard: View {
             let d = model.selectedDetails
             let airline = model.catalog.airline(forCallsign: a.callsign)
             VStack(alignment: .leading, spacing: 12) {
+                if compact {
+                    Capsule().fill(.secondary.opacity(0.5)).frame(width: 36, height: 5).frame(maxWidth: .infinity)
+                        .padding(.top, -6).accessibilityHidden(true)
+                }
                 header(a, airline: airline, route: d?.route)
+                if let saved = model.savedEntry(for: a), saved.kind == .flownOn { flownBadge(saved) }
                 if let d, let r = d.route, !d.routeLooksWrong { RouteStrip(route: r, aircraft: a) }
                 else if d?.routeLooksWrong == true { routeUnsure }
                 TimelineView(.periodic(from: .now, by: 1)) { ctx in stats(a, at: ctx.date) }
+                actions(a)
                 if !compact || expanded {
                     PhotoView(photo: d?.photo, checked: d?.photoChecked ?? false)
                     details(a, airline: airline)
-                    actions(a)
+                } else {
+                    Button { withAnimation(.spring(duration: 0.35)) { expanded = true } } label: {
+                        Label("Photo and details", systemImage: "chevron.up").font(.footnote.weight(.semibold)).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("moreDetails")
                 }
             }
             .padding(16)
             .frame(maxWidth: compact ? 640 : .infinity, alignment: .leading)
             .glassEffect(.regular, in: .rect(cornerRadius: Theme.corner))
             .contentShape(.rect(cornerRadius: Theme.corner))
-            .onTapGesture { if compact { withAnimation(.spring(duration: 0.35)) { expanded.toggle() } } }
+            .onChange(of: model.selectedHex) { _, _ in expanded = false }
             .gesture(DragGesture(minimumDistance: 20).onEnded { g in
                 guard compact else { return }
                 withAnimation(.spring(duration: 0.35)) {
@@ -34,6 +45,7 @@ struct FlightCard: View {
                     else if g.translation.height > 30 { if expanded { expanded = false } else { model.select(nil) } }
                 }
             })
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("flightCard")
         }
     }
@@ -127,9 +139,31 @@ struct FlightCard: View {
         .font(.subheadline)
     }
 
+    private func flownBadge(_ p: SavedPlane) -> some View {
+        Label {
+            Text(["You flew on this plane", p.flownOn.map { $0.formatted(date: .abbreviated, time: .omitted) }, p.note.isEmpty ? nil : p.note]
+                .compactMap { $0 }.joined(separator: " · "))
+        } icon: { Image(systemName: "star.fill") }
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(Theme.accent)
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Theme.accent.opacity(0.14), in: .rect(cornerRadius: 10))
+    }
+
     private func actions(_ a: Aircraft) -> some View {
         @Bindable var model = model
-        return HStack(spacing: 10) {
+        let saved = model.savedEntry(for: a)
+        return HStack(spacing: 8) {
+            Button {
+                if saved != nil { model.editingSaved = saved } else { model.save(a) }
+            } label: {
+                Label(saved == nil ? "Save" : "Saved", systemImage: saved == nil ? "star" : "star.fill")
+                    .frame(maxWidth: .infinity)
+                    .foregroundStyle(saved == nil ? Color.primary : Theme.accent)
+            }
+            .buttonStyle(.glass)
+            .disabled(a.registration == nil)
+            .accessibilityIdentifier("saveButton")
             Button {
                 model.following.toggle()
                 if model.following { model.centerRequest = .init(center: a.coordinate, spanDeg: nil) }
@@ -141,11 +175,13 @@ struct FlightCard: View {
             .buttonStyle(.glass)
             .accessibilityIdentifier("follow")
             ShareLink(item: shareText(a)) {
-                Label("Share", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
+                Image(systemName: "square.and.arrow.up").frame(width: 30)
             }
             .buttonStyle(.glass)
+            .accessibilityLabel("Share")
         }
         .controlSize(.large)
+        .labelStyle(.titleAndIcon)
     }
 
     private func shareText(_ a: Aircraft) -> String {

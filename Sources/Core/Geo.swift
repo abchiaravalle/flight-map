@@ -246,3 +246,13 @@ public enum RouteCheck {
         return true
     }
 }
+
+
+/// Web Mercator in Apple's MKMapPoint units (world = 268,435,456 points wide), without MapKit.
+public enum Mercator {
+    public static let worldWidth = 268_435_456.0
+    public static func point(lat: Double, lon: Double) -> (x: Double, y: Double) {
+        let s = sin(min(max(lat, -85.05112878), 85.05112878) * .pi / 180)
+        return ((lon + 180) / 360 * worldWidth, (0.5 - log((1 + s) / (1 - s)) / (4 * .pi)) * worldWidth)
+    }
+}

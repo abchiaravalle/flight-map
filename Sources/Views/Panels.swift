@@ -36,6 +36,7 @@ struct SearchResultsView: View {
         .scrollBounceBehavior(.basedOnSize)
         .frame(height: min(contentHeight, maxHeight))   // hug the results; scroll only past the cap
         .glassEffect(.regular, in: .rect(cornerRadius: Theme.corner))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("searchResults")
     }
 
@@ -167,6 +168,7 @@ struct AirportCard: View {
         .padding(16)
         .frame(maxWidth: compact ? 640 : .infinity, alignment: .leading)
         .glassEffect(.regular, in: .rect(cornerRadius: Theme.corner))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("airportCard")
     }
 }

@@ -59,6 +59,7 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var model = model
+        let _ = Perf.shared.bodies += 1
         ZStack {
             MapCanvas(model: model)
                 .ignoresSafeArea()
@@ -72,6 +73,10 @@ struct RootView: View {
         .sheet(isPresented: $model.showingFilters) { FiltersView().environment(model).presentationDetents([.medium, .large]) }
         .sheet(isPresented: $model.showingSettings) { SettingsView().environment(model).presentationDetents([.large]) }
         .sheet(isPresented: $model.showingOverhead) { OverheadView().environment(model).presentationDetents([.medium, .large]) }
+        .sheet(isPresented: $model.showingSaved) { SavedPlanesView().environment(model).presentationDetents([.medium, .large]) }
+        .sheet(item: Binding(get: { model.showingSaved ? nil : model.editingSaved }, set: { model.editingSaved = $0 })) { p in
+            SavedPlaneEditor(plane: p).environment(model)
+        }
         .onAppear { model.start() }
         // Only ask the networks for planes while someone is looking (good citizen: no background polling).
         .onChange(of: scenePhase) { _, phase in
@@ -85,20 +90,27 @@ struct RootView: View {
     private var phoneChrome: some View {
         VStack(spacing: 10) {
             topBar
-            if model.showingSearch { SearchResultsView(onDone: { searchFocused = false }, maxHeight: 460) }
-            HStack(alignment: .top) {
-                StatusPill()
-                Spacer()
-                ControlColumn()
+            if model.showingSearch {
+                SearchResultsView(onDone: { searchFocused = false }, maxHeight: 460)
+            } else {
+                HStack(alignment: .top) {
+                    StatusPill()
+                    Spacer()
+                    MapButtons()
+                }
             }
             Spacer(minLength: 0)
             if !model.showingSearch {
-                if model.selected != nil {
+                if model.selectedHex != nil {
                     FlightCard(compact: true).transition(.move(edge: .bottom).combined(with: .opacity))
                 } else if let a = model.selectedAirport {
                     AirportCard(airport: a, compact: true).transition(.move(edge: .bottom).combined(with: .opacity))
                 } else {
-                    HStack { AltitudeLegend(); Spacer() }
+                    VStack(alignment: .leading, spacing: 8) {
+                        AltitudeLegend()
+                        BottomBar()
+                    }
+                    .transition(.opacity)
                 }
             }
         }
@@ -117,10 +129,12 @@ struct RootView: View {
                 topBar
                 if model.showingSearch {
                     SearchResultsView(onDone: { searchFocused = false }, maxHeight: 620)
-                } else if model.selected != nil {
-                    FlightCard(compact: false)
+                } else if model.selectedHex != nil {
+                    ScrollView { FlightCard(compact: false) }.scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize)
                 } else if let a = model.selectedAirport {
                     AirportCard(airport: a, compact: false)
+                } else {
+                    BottomBar()
                 }
                 Spacer(minLength: 0)
                 AltitudeLegend().padding(.bottom, 26)   // Apple's map credit sits under it
@@ -128,12 +142,11 @@ struct RootView: View {
             .frame(width: 380)
             .animation(.spring(duration: 0.35), value: model.selectedHex)
             .animation(.spring(duration: 0.35), value: model.selectedAirport)
+            Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 10) {
-                StatusPill()
+                HStack(alignment: .top, spacing: 10) { StatusPill(); MapButtons() }
                 Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            ControlColumn()
         }
         .padding(16)
     }
@@ -159,14 +172,23 @@ struct RootView: View {
                 } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close search")
-            } else if let al = model.settings.filter.airlineICAO {
-                Button { model.settings.filter.airlineICAO = nil } label: {
-                    HStack(spacing: 4) { Text(al).font(.caption.weight(.bold)); Image(systemName: "xmark").font(.caption2.weight(.bold)) }
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(Theme.accent.opacity(0.25), in: Capsule())
+            } else {
+                if let al = model.settings.filter.airlineICAO {
+                    Button { model.settings.filter.airlineICAO = nil } label: {
+                        HStack(spacing: 4) { Text(al).font(.caption.weight(.bold)); Image(systemName: "xmark").font(.caption2.weight(.bold)) }
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Theme.accent.opacity(0.25), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Show all airlines")
+                }
+                Button { model.showingSettings = true } label: {
+                    Image(systemName: "gearshape").font(.system(size: 16, weight: .semibold)).foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32).contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Show all airlines")
+                .accessibilityLabel("Settings")
+                .accessibilityIdentifier("settings")
             }
         }
         .padding(.horizontal, 16)
@@ -194,7 +216,12 @@ struct StatusPill: View {
                 } else {
                     Text("\(model.visibleCount.formatted()) planes")
                         .contentTransition(.numericText())
-                    if model.status.partial { Text("· zoom in for all").foregroundStyle(.secondary) }
+                    if model.fill.total > 1, model.fill.done < model.fill.total {
+                        Text("· loading \(Int(Double(model.fill.done) / Double(model.fill.total) * 100))%").foregroundStyle(.secondary)
+                            .contentTransition(.numericText())
+                    } else if model.status.partial {
+                        Text("· zoom in for all").foregroundStyle(.secondary)
+                    }
                 }
             }
             .font(.footnote.weight(.semibold))
@@ -231,12 +258,13 @@ struct AltitudeLegend: View {
 
 // MARK: - Controls
 
-struct ControlColumn: View {
+/// Map-only buttons, top right (like Apple Maps): map style/layers and my location.
+struct MapButtons: View {
     @Environment(AppModel.self) private var model
     var body: some View {
         @Bindable var model = model
-        GlassEffectContainer(spacing: 10) {
-            VStack(spacing: 10) {
+        GlassEffectContainer(spacing: 0) {
+            VStack(spacing: 0) {
                 Menu {
                     Picker("Map", selection: $model.settings.look) {
                         ForEach(MapLook.allCases) { Text($0.label).tag($0) }
@@ -244,49 +272,72 @@ struct ControlColumn: View {
                     Divider()
                     Toggle("Weather radar", systemImage: "cloud.rain", isOn: $model.settings.showRadar)
                     Toggle("Airports", systemImage: "airplane.departure", isOn: $model.settings.showAirports)
-                    Toggle("Labels", systemImage: "textformat", isOn: $model.settings.showLabels)
+                    Toggle("Plane labels", systemImage: "textformat", isOn: $model.settings.showLabels)
                     Toggle("Flight trail", systemImage: "point.topleft.down.to.point.bottomright.curvepath", isOn: $model.settings.showTrail)
-                } label: {
-                    controlIcon("square.3.layers.3d")
-                }
+                } label: { icon("map") }
                 .menuIndicator(.hidden)
-                .accessibilityLabel("Map layers")
+                .accessibilityLabel("Map style and layers")
                 .accessibilityIdentifier("layers")
-
-                Button { model.showingFilters = true } label: {
-                    controlIcon(model.settings.filter.isActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
-                }
-                .accessibilityLabel("Filters")
-                .accessibilityIdentifier("filters")
-
-                Button { model.showingOverhead = true } label: { controlIcon("binoculars") }
-                    .accessibilityLabel("Planes near me")
-                    .accessibilityIdentifier("overhead")
-
+                Divider().frame(width: 28)
                 Button {
                     Locator.shared.request {
                         if let c = model.userLocation { model.centerRequest = .init(center: c, spanDeg: 1.2) }
                     }
-                } label: { controlIcon("location") }
+                } label: { icon("location") }
                 .accessibilityLabel("My location")
-
-                Button { model.showingSettings = true } label: { controlIcon("gearshape") }
-                    .accessibilityLabel("Settings")
-                    .accessibilityIdentifier("settings")
             }
+            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 14))
         }
         .buttonStyle(.plain)
     }
-
-    private func controlIcon(_ name: String) -> some View {
-        Image(systemName: name)
-            .font(.system(size: 17, weight: .semibold))
-            .frame(width: 46, height: 46)
-            .contentShape(.circle)
-            .glassEffect(.regular.interactive(), in: .circle)
+    private func icon(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 17, weight: .semibold)).frame(width: 46, height: 44).contentShape(.rect)
     }
 }
 
+/// The three things people come back for, labeled, at the bottom (phone) or under search (iPad/Mac).
+struct BottomBar: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        let live = model.saved.filter { model.savedStatus[$0.registration]?.isLive == true }.count
+        HStack(spacing: 0) {
+            item("My planes", icon: live > 0 ? "star.fill" : "star", count: live, highlight: live > 0, id: "savedButton") {
+                model.showingSaved = true
+            }
+            item("Near me", icon: "binoculars", id: "overhead") { model.showingOverhead = true }
+            item("Filters", icon: model.settings.filter.isActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease",
+                 highlight: model.settings.filter.isActive, id: "filters") { model.showingFilters = true }
+        }
+        .padding(.vertical, 6)
+        .glassEffect(.regular, in: .rect(cornerRadius: 22))
+    }
+
+    /// `count` > 0 shows a small number on the icon (e.g. how many saved planes are flying right now).
+    private func item(_ title: String, icon: String, count: Int = 0, highlight: Bool = false, id: String,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: icon).font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(highlight ? Theme.accent : .primary)
+                    .overlay(alignment: .topTrailing) {
+                        if count > 0 {
+                            Text("\(count)").font(.caption2.weight(.bold).monospacedDigit()).foregroundStyle(.black)
+                                .padding(.horizontal, 5).frame(minWidth: 17, minHeight: 17)
+                                .background(Theme.accent, in: Capsule())
+                                .offset(x: 12, y: -7)
+                        }
+                    }
+                Text(title).font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                    .foregroundStyle(highlight ? Theme.accent : .primary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(count > 0 ? "\(title), \(count) flying now" : title)
+        .accessibilityIdentifier(id)
+    }
+}
 
 /// Small source credit on the map itself (adsb.fi asks for a visible credit with a link; RainViewer too while radar
 /// is on). Sits bottom-right, opposite Apple's own map credit.

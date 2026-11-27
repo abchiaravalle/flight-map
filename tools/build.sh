@@ -23,6 +23,9 @@ case "$WHAT" in
     DEST=$([ "$WHAT" = ipad ] && echo "$IPAD" || echo "$SIM")
     if xcodebuild -project FlightMap.xcodeproj -scheme FlightMap -configuration Debug -destination "id=$DEST" -derivedDataPath build-sim build > build-sim.log 2>&1; then echo "iOS BUILD OK"; else echo "iOS BUILD FAILED"; R=1; fi
     filter build-sim.log ;;
+  ui)
+    if xcodebuild -project FlightMap.xcodeproj -scheme FlightMap -destination "id=$SIM" -derivedDataPath build-ui test > build-ui.log 2>&1; then echo "UI TESTS OK"; else echo "UI TESTS FAILED"; R=1; fi
+    grep -E "error:|Test Case .*(passed|failed)|Executed" build-ui.log | sed 's|.*/flight-map/||' | sort -u | tail -20 ;;
   mac)
     if xcodebuild -project FlightMap.xcodeproj -scheme FlightMapMac -configuration Debug -destination 'platform=macOS' -derivedDataPath build-mac build > build-mac.log 2>&1; then echo "MAC BUILD OK"; else echo "MAC BUILD FAILED"; R=1; fi
     filter build-mac.log ;;

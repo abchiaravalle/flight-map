@@ -117,7 +117,7 @@ final class PlaneImageCache {
         case .emergency: fill = CGColor(srgbRed: 1, green: 0.23, blue: 0.27, alpha: 1)
         case .selected: fill = CGColor(srgbRed: 1, green: 0.84, blue: 0.3, alpha: 1)
         case .dimmed:
-            let c = AltitudePalette.bandColor(band); fill = CGColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 0.45)
+            let c = AltitudePalette.bandColor(band); fill = CGColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 0.55)
         case .normal:
             let c = AltitudePalette.bandColor(band); fill = CGColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 1)
         }

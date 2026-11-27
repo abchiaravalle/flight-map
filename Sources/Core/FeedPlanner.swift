@@ -21,6 +21,11 @@ public struct FeedPlanner: Sendable {
     public static let adsblolDailyBudget = 380
     public static let adsblolDailyCap = 480
     public static let adsblolSpacing: TimeInterval = 5
+    /// Filling a freshly opened wide view: adsb.lol helps (one every 1.2 s, at most 12 per fill) so the screen
+    /// fills about twice as fast. Costs at most 12 of its 500 daily requests per fill.
+    public static let burstSpacing: TimeInterval = 1.2
+    public static let burstMax = 12
+    public var burstUsed = 0
 
     public var lastFetched: [String: Date] = [:]
     public var backoff: [FeedSource: Backoff] = [:]
@@ -64,6 +69,7 @@ public struct FeedPlanner: Sendable {
     /// The next request, or nil when everything visible is fresh enough (or every feed is resting).
     public func next(cells: [CoverageCell], now: Date) -> Request? {
         let minAge = Self.minAge(cellCount: cells.count)
+        let unfetched = cells.filter { lastFetched[$0.key] == nil }
         var best: (CoverageCell, Date)?
         for c in cells {
             let t = lastFetched[c.key] ?? .distantPast
@@ -74,7 +80,22 @@ public struct FeedPlanner: Sendable {
         if available(.adsbfi, now: now) { return .cell(cell, .adsbfi) }
         // adsb.fi resting (rate limited or down): only then spend the small backup budget.
         if (backoff[.adsbfi]?.until ?? .distantPast) > now, available(.adsblol, now: now) { return .cell(cell, .adsblol) }
+        // Big empty view: let adsb.lol fill the far side while adsb.fi works from the middle out.
+        if unfetched.count >= 4, burstUsed < Self.burstMax, burstAvailable(now: now), let far = unfetched.last {
+            return .cell(far, .adsblol)
+        }
         return nil
+    }
+
+    func burstAvailable(now: Date) -> Bool {
+        guard (backoff[.adsblol]?.until ?? .distantPast) <= now else { return false }
+        if let r = lolRemaining, r <= 500 - Self.adsblolDailyBudget { return false }
+        return lolUsed(now) < Self.adsblolDailyBudget && now.timeIntervalSince(lastRequest[.adsblol] ?? .distantPast) >= Self.burstSpacing
+    }
+
+    /// Call when the view is fully loaded so the next big jump gets a fresh burst.
+    public mutating func resetBurstIfFilled(cells: [CoverageCell]) {
+        if cells.allSatisfy({ lastFetched[$0.key] != nil }) { burstUsed = 0 }
     }
 
     // MARK: bookkeeping
@@ -84,7 +105,10 @@ public struct FeedPlanner: Sendable {
         case .cell(let c, let f):
             lastRequest[f] = now
             lastFetched[c.key] = now
-            if f == .adsblol { countLol(now) }
+            if f == .adsblol {
+                countLol(now)
+                if (backoff[.adsbfi]?.until ?? .distantPast) <= now { burstUsed += 1 }
+            }
         }
     }
 

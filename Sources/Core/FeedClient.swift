@@ -4,7 +4,7 @@ import Foundation
 /// the device to a public service that invites this kind of use. The User-Agent names the app and gives a contact
 /// URL, which Planespotters requires and the others ask for.
 public actor FeedClient {
-    public static let userAgent = "FlightMap/0.1 (+https://github.com/abchiaravalle/flight-map)"
+    public static let userAgent = "FlightMap/0.2 (+https://github.com/abchiaravalle/flight-map)"
 
     public struct HTTPError: Error, LocalizedError {
         public var status: Int

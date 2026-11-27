@@ -9,7 +9,7 @@ settings:
   base:
     DEVELOPMENT_TEAM: 9V2BAER3Y9
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.1"
+    MARKETING_VERSION: "0.2"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.0"
     GENERATE_INFOPLIST_FILE: YES
@@ -71,6 +71,19 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+  FlightMapUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: FlightMap
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: studio.amplifi.apps.flightmap.uitests
+        TARGETED_DEVICE_FAMILY: "1,2"
+        TEST_TARGET_NAME: FlightMap
+        GENERATE_INFOPLIST_FILE: YES
   FlightCoreTests:
     type: bundle.unit-test
     platform: macOS
@@ -94,8 +107,9 @@ schemes:
     build:
       targets:
         FlightMap: all
+        FlightMapUITests: [test]
     test:
-      targets: []
+      targets: [FlightMapUITests]
   FlightMapMac:
     build:
       targets:

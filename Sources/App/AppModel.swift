@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 import SwiftUI
 import CoreLocation
 import Observation
@@ -71,13 +72,24 @@ final class AppModel {
     @ObservationIgnored private(set) var planner = FeedPlanner()
     @ObservationIgnored let client: FeedClient
     let catalog = Catalog.bundled()
-    @ObservationIgnored private(set) var corrections: [String: Motion.Correction] = [:]
+    @ObservationIgnored var corrections: [String: Motion.Correction] = [:]
     /// Positions we've seen this session per plane (extends the published path, or stands in when there is none).
     @ObservationIgnored private(set) var breadcrumbs: [String: [TrackPoint]] = [:]
 
+    // Saved planes (by tail number), stored on the device only
+    var saved: [SavedPlane] = SavedStore.load() { didSet { if saved != oldValue { SavedStore.save(saved) } } }
+    var savedStatus: [String: SavedStatus] = [:]
+    var savedCheckedAt: Date?
+    var showingSaved = false
+    var editingSaved: SavedPlane?
+    @ObservationIgnored private var savedLoop: Task<Void, Never>?
+    @ObservationIgnored private var lastWatch: [String: WatchEvents.State] = SavedStore.loadWatch()
+
     // View state
     var settings = AppSettings.load() { didSet { if settings != oldValue { settings.save(); filterVersion += 1 } } }
-    var visibleBox = GeoBox(center: Geo.Point(lat: 39, lon: -96), latSpan: 30, lonSpan: 50)
+    /// Where the map is looking. Not observed: the map changes it every frame of a pan, and SwiftUI views that read
+    /// it would rebuild 60 times a second. Views that need it read it on their own timer.
+    @ObservationIgnored var visibleBox = GeoBox(center: Geo.Point(lat: 39, lon: -96), latSpan: 30, lonSpan: 50)
     var selectedHex: String? { didSet { if selectedHex != oldValue { selectionChanged() } } }
     var selectedAirport: Airport?
     var details: [String: FlightDetails] = [:]
@@ -106,6 +118,10 @@ final class AppModel {
     let sampleMode: Bool
     let uiTest: Bool
     @ObservationIgnored let debugLog = UserDefaults.standard.bool(forKey: "fmLog")
+    /// Bumps whenever the plane list changes (the map layer redraws only when needed).
+    @ObservationIgnored private(set) var storeVersion = 0
+    /// How much of the visible area has been loaded (for the status pill while a big view fills).
+    var fill: (done: Int, total: Int) = (0, 0)
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored var requestLog: [FeedSource: Int] = [:]
@@ -119,11 +135,15 @@ final class AppModel {
         uiTest = d.bool(forKey: "uiTest")
         let base = d.string(forKey: "feedBase").flatMap(URL.init(string:))
         client = FeedClient(overrideBase: base)
-        if sampleMode { settings = AppSettings() }
+        if sampleMode {
+            settings = AppSettings()
+            SavedStore.disabled = true          // sample/test runs never touch the real saved list
+            saved = []
+        }
         visibleBox = Self.startingView(sample: sampleMode)
         if let saved = d.string(forKey: "lastView"), !sampleMode, d.string(forKey: "view") == nil {
             let p = saved.split(separator: ",").compactMap { Double($0) }
-            if p.count == 3 { visibleBox = GeoBox(center: Geo.Point(lat: p[0], lon: p[1]), latSpan: p[2], lonSpan: p[2]) }
+            if p.count == 3 { visibleBox = GeoBox(center: Geo.Point(lat: p[0], lon: p[1]), latSpan: min(p[2], 12), lonSpan: min(p[2], 12)) }
         }
     }
 
@@ -135,8 +155,18 @@ final class AppModel {
             if p.count == 3 { return GeoBox(center: Geo.Point(lat: p[0], lon: p[1]), latSpan: p[2], lonSpan: p[2]) }
         }
         if sample { return GeoBox(center: Geo.Point(lat: 34.0, lon: -84.4), latSpan: 3.2, lonSpan: 3.2) }
+        // A regional view loads in a few seconds (the whole country takes ~40 requests at 1 per second).
+        let zones: [String: (Double, Double)] = [
+            "America/New_York": (36.5, -81), "America/Detroit": (41.5, -84), "America/Chicago": (36.5, -92),
+            "America/Denver": (39.5, -105), "America/Phoenix": (33.5, -112), "America/Los_Angeles": (36, -119.5),
+            "America/Anchorage": (61.2, -150), "Pacific/Honolulu": (21.0, -157.5), "America/Toronto": (43.7, -79.6),
+            "America/Vancouver": (49.2, -123), "Europe/London": (51.5, -1), "Europe/Paris": (48.9, 2.4),
+            "Europe/Berlin": (50.5, 9), "Asia/Tokyo": (35.6, 139.8), "Australia/Sydney": (-33.9, 151.2)]
+        if let z = zones[TimeZone.current.identifier] {
+            return GeoBox(center: Geo.Point(lat: z.0, lon: z.1), latSpan: 7, lonSpan: 7)
+        }
         let region = Locale.current.region?.identifier ?? "US"
-        if region == "US" { return GeoBox(center: Geo.Point(lat: 37.5, lon: -96), latSpan: 24, lonSpan: 24) }
+        if region == "US" { return GeoBox(center: Geo.Point(lat: 36.5, lon: -88), latSpan: 9, lonSpan: 9) }
         let cat = Catalog.bundled()
         if let a = cat.airports.filter({ $0.country == region && $0.isMajor }).max(by: { $0.longestRunwayFt < $1.longestRunwayFt }) {
             return GeoBox(center: Geo.Point(lat: a.lat, lon: a.lon), latSpan: 6, lonSpan: 6)
@@ -158,6 +188,7 @@ final class AppModel {
         guard loop == nil else { return }
         if sampleMode { loadSample(); return }
         if uiTest { Task { try? await Task.sleep(for: .seconds(6)); applyTestLaunchArgs() } }
+        startSavedLoop()
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.tick()
@@ -166,8 +197,9 @@ final class AppModel {
         }
     }
 
-    func stop() { loop?.cancel(); loop = nil }
+    func stop() { loop?.cancel(); loop = nil; savedLoop?.cancel(); savedLoop = nil }
 
+    /// Called when a pan/zoom ENDS (not every frame).
     func viewChanged(_ box: GeoBox) {
         visibleBox = box
         if !sampleMode {
@@ -189,6 +221,9 @@ final class AppModel {
             let minGap = 2.5 + min(6, kb / 60)
             return now.timeIntervalSince(planner.lastFetched[c.key] ?? .distantPast) >= minGap
         }
+        let done = cells.filter { planner.lastFetched[$0.key] != nil }.count
+        if fill.done != done || fill.total != cells.count { fill = (done, cells.count) }
+        planner.resetBurstIfFilled(cells: cells)
         guard let req = planner.next(cells: ready, now: now) else {
             store.prune(now: now)
             return
@@ -203,7 +238,13 @@ final class AppModel {
             if feed == .adsblol, let r = resp.headers["x-ratelimit-remaining"].flatMap({ Int($0.split(separator: ",").first ?? "") }) {
                 planner.lolRemaining = r
             }
-            let result = try FeedDecoder.readsb(resp.data, feed: feed, fetchedAt: fetched)
+            let td = CACurrentMediaTime()
+            let data = resp.data
+            // JSON parsing happens off the main thread so the map never waits on it.
+            let result = try await Task.detached(priority: .userInitiated) {
+                try FeedDecoder.readsb(data, feed: feed, fetchedAt: fetched)
+            }.value
+            Perf.shared.decodeMs += (CACurrentMediaTime() - td) * 1000
             planner.succeeded(feed)
             cellPayload[cell.key] = resp.data.count
             if debugLog { print(String(format: "FMLOG %.3f OK %@ planes=%d bytes=%d store=%d", fetched.timeIntervalSince1970, feed.rawValue, result.aircraft.count, resp.data.count, store.count)) }
@@ -225,10 +266,13 @@ final class AppModel {
     }
 
     private func apply(_ batch: [Aircraft], coverage: FlightStore.Coverage?, at t: Date) {
+        let ta = CACurrentMediaTime()
+        defer { Perf.shared.applyMs += (CACurrentMediaTime() - ta) * 1000 }
         // Remember where each plane is drawn right now, so a fresh fix glides in instead of jumping.
         var shown: [String: Geo.Point] = [:]
         for a in batch { if let old = store.aircraft[a.hex] { shown[a.hex] = displayPosition(old, at: t) } }
         let r = store.merge(batch, coverage: coverage, now: t)
+        storeVersion &+= 1
         for hex in r.moved {
             guard let new = store.aircraft[hex], let was = shown[hex] else { continue }
             corrections[hex] = Motion.Correction.between(shown: was, newPrediction: Motion.predicted(new, at: t), at: t)
@@ -405,6 +449,7 @@ final class AppModel {
     /// Jump to a plane found by a worldwide search.
     func open(_ a: Aircraft) {
         store.merge([a], coverage: nil, now: Date())
+        storeVersion &+= 1
         centerRequest = CenterRequest(center: a.coordinate, spanDeg: 3)
         select(a.hex)
         showingSearch = false
@@ -424,6 +469,130 @@ final class AppModel {
         searchText = ""
     }
 
+    // MARK: saved planes
+
+    func isSaved(_ a: Aircraft) -> Bool { savedEntry(for: a) != nil }
+
+    func savedEntry(for a: Aircraft) -> SavedPlane? {
+        saved.first { s in (s.hex != nil && s.hex == a.hex) || (a.registration.map(SavedPlane.normalize) == s.registration) }
+    }
+
+    /// Save (or open the existing entry for) a plane on the map.
+    func save(_ a: Aircraft, kind: SavedPlane.Kind = .following) {
+        guard let reg = a.registration else { return }
+        if let i = saved.firstIndex(where: { $0.registration == SavedPlane.normalize(reg) }) {
+            saved[i].learn(from: a); editingSaved = saved[i]; return
+        }
+        var p = SavedPlane(registration: reg, hex: a.hex, kind: kind)
+        p.learn(from: a)
+        saved.insert(p, at: 0)
+        savedStatus[p.registration] = a.onGround ? .onGround(a) : .flying(a)
+        editingSaved = p
+    }
+
+    /// Save by typing a tail number (works for planes that aren't flying right now).
+    @discardableResult
+    func save(registration raw: String, kind: SavedPlane.Kind, note: String, flownOn: Date?, notify: Bool) -> SavedPlane? {
+        let reg = SavedPlane.normalize(raw)
+        guard reg.count >= 2 else { return nil }
+        if let i = saved.firstIndex(where: { $0.registration == reg }) {
+            saved[i].kind = kind; saved[i].note = note; saved[i].flownOn = flownOn; saved[i].notify = notify
+            return saved[i]
+        }
+        let p = SavedPlane(registration: reg, hex: NNumber.icao(reg), kind: kind, note: note, flownOn: flownOn, notify: notify)
+        saved.insert(p, at: 0)
+        Task { await refreshSaved() }
+        return p
+    }
+
+    func update(_ p: SavedPlane) {
+        if let i = saved.firstIndex(where: { $0.registration == p.registration }) { saved[i] = p }
+        if p.notify { Notifier.askOnce() }
+    }
+
+    func remove(_ p: SavedPlane) {
+        saved.removeAll { $0.registration == p.registration }
+        savedStatus[p.registration] = nil
+    }
+
+    /// Show a saved plane on the map (jump there when it's live).
+    func show(_ p: SavedPlane) {
+        showingSaved = false
+        if case .flying(let a)? = savedStatus[p.registration] { open(a); return }
+        if case .onGround(let a)? = savedStatus[p.registration] { open(a); return }
+        if let lat = p.lastLat, let lon = p.lastLon {
+            centerRequest = CenterRequest(center: .init(latitude: lat, longitude: lon), spanDeg: 2)
+        }
+    }
+
+    private func startSavedLoop() {
+        guard savedLoop == nil, !sampleMode else { return }
+        savedLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshSaved()
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+    }
+
+    /// One worldwide lookup for every saved plane at once (adsb.fi takes a comma list of transponder codes), plus a
+    /// one-off registration lookup for any saved plane whose code we don't know yet. Shares adsb.fi's 1/s limit.
+    func refreshSaved() async {
+        guard !sampleMode else { return }          // sample mode never touches the network
+        guard !saved.isEmpty else { savedStatus = [:]; return }
+        let now = Date()
+        var byHex: [String: Aircraft] = [:]
+        // Planes already on the map need no request.
+        for p in saved { if let h = p.hex, let a = store.aircraft[h] { byHex[h] = a } }
+        let need = saved.compactMap(\.hex).filter { byHex[$0] == nil }
+        for chunk in stride(from: 0, to: need.count, by: 40).map({ Array(need[$0..<min($0 + 40, need.count)]) }) {
+            await waitForAdsbFi()
+            if let u = URL(string: "https://opendata.adsb.fi/api/v2/icao/\(chunk.joined(separator: ","))"),
+               let r = try? await client.get(u), let res = try? FeedDecoder.readsb(r.data, feed: .adsbfi) {
+                for a in res.aircraft { byHex[a.hex] = a }
+            }
+        }
+        for p in saved where p.hex == nil {
+            await waitForAdsbFi()
+            if let u = URL(string: "https://opendata.adsb.fi/api/v2/registration/\(p.registration)"),
+               let r = try? await client.get(u), let res = try? FeedDecoder.readsb(r.data, feed: .adsbfi), let a = res.aircraft.first {
+                byHex[a.hex] = a
+                if let i = saved.firstIndex(where: { $0.registration == p.registration }) { saved[i].hex = a.hex }
+            }
+        }
+        var status: [String: SavedStatus] = [:]
+        var states: [String: WatchEvents.State] = [:]
+        for (i, p) in saved.enumerated() {
+            let a = p.hex.flatMap { byHex[$0] }
+            if let a {
+                saved[i].learn(from: a)
+                status[p.registration] = a.onGround ? .onGround(a) : .flying(a)
+            } else {
+                status[p.registration] = p.hex == nil ? .unknownCode : .notTracked
+            }
+            states[p.registration] = WatchEvents.state(a)
+        }
+        savedStatus = status
+        savedCheckedAt = now
+        let events = WatchEvents.events(previous: lastWatch, current: states,
+                                        alertsOn: Set(saved.filter(\.notify).map(\.registration)))
+        for e in events {
+            guard let p = saved.first(where: { $0.registration == e.registration }) else { continue }
+            Notifier.post(event: e, plane: p, catalog: catalog)
+        }
+        lastWatch = states
+        SavedStore.saveWatch(states)
+    }
+
+    private func waitForAdsbFi() async {
+        while !planner.available(.adsbfi, now: Date()) {
+            try? await Task.sleep(for: .milliseconds(150))
+            if Task.isCancelled { return }
+        }
+        planner.lastRequest[.adsbfi] = Date()
+        requestLog[.adsbfi, default: 0] += 1
+    }
+
     // MARK: sample mode (offline, for tests and screenshots)
 
     private func loadSample() {
@@ -437,7 +606,24 @@ final class AppModel {
                                              lat: p.lat, lon: p.lon, altitudeFt: 30000, groundSpeedKt: 1, trackDeg: trk, feed: .sample))
             }
         }
+        // Speed test: N made-up planes spread over the lower 48 (never shown outside -sampleStress).
+        let stress = UserDefaults.standard.integer(forKey: "sampleStress")
+        if stress > 0 {
+            var rng = SystemRandomNumberGenerator()
+            let types = ["B738", "A320", "A321", "B77W", "E75L", "CRJ9", "C172", "DH8D", "B789", "EC35"]
+            let cats = ["A3", "A3", "A3", "A5", "A2", "A2", "A1", "A2", "A5", "A7"]
+            for i in 0..<stress {
+                let k = Int.random(in: 0..<types.count, using: &rng)
+                let ground = Int.random(in: 0..<10, using: &rng) == 0
+                res.aircraft.append(Aircraft(hex: String(format: "f%05x", i), callsign: String(format: "TST%d", i), typeCode: types[k],
+                                             category: cats[k], lat: Double.random(in: 26...48, using: &rng), lon: Double.random(in: -123 ... -70, using: &rng),
+                                             altitudeFt: ground ? nil : Int.random(in: 1000...41000, using: &rng), onGround: ground,
+                                             groundSpeedKt: ground ? 0 : Double.random(in: 120...520, using: &rng), trackDeg: Double.random(in: 0..<360, using: &rng),
+                                             feed: .sample))
+            }
+        }
         store.merge(res.aircraft, coverage: nil, now: Date())
+        storeVersion &+= 1
         status.lastUpdate = Date(); status.activeFeed = .sample
         // Keep the sample alive: re-stamp positions forward every few seconds so nothing ages out.
         loop = Task { [weak self] in
@@ -449,9 +635,11 @@ final class AppModel {
                     var b = a; let p = Motion.predicted(a, at: now); b.lat = p.lat; b.lon = p.lon; b.positionTime = now; return b
                 }
                 self.store.merge(moved, coverage: nil, now: now)
+                self.storeVersion &+= 1
                 self.status.lastUpdate = now
             }
         }
+        if UserDefaults.standard.bool(forKey: "sampleSaved") { loadSampleSaved() }
         applyTestLaunchArgs()
         if let pick = UserDefaults.standard.string(forKey: "select") {
             if let a = store.aircraft.values.first(where: { $0.callsign == pick || $0.hex == pick }) { select(a.hex) }
@@ -470,8 +658,29 @@ final class AppModel {
         case "settings": showingSettings = true
         case "filters": showingFilters = true
         case "overhead": showingOverhead = true
+        case "saved": showingSaved = true
         default: break
         }
+    }
+
+    /// Made-up saved list for screenshots: two planes from the sample snapshot, one not flying.
+    private func loadSampleSaved() {
+        SavedStore.disabled = true          // never write sample entries over the real list
+        var list: [SavedPlane] = []
+        let picks = store.aircraft.values.filter { $0.registration != nil && !$0.onGround && ($0.callsign ?? "").hasPrefix("DAL") }
+            .sorted { $0.hex < $1.hex }.prefix(2)
+        for (i, a) in picks.enumerated() {
+            var p = SavedPlane(registration: a.registration!, hex: a.hex, kind: i == 0 ? .flownOn : .following,
+                               note: i == 0 ? "Sample: a flight I took" : "", flownOn: i == 0 ? Date(timeIntervalSince1970: 1_750_000_000) : nil,
+                               notify: i == 1)
+            p.learn(from: a); list.append(p)
+            savedStatus[p.registration] = .flying(a)
+        }
+        var old = SavedPlane(registration: "N12345", kind: .following, note: "Sample: not flying today")
+        old.typeCode = "C172"; old.lastSeen = Date(timeIntervalSince1970: 1_793_000_000)
+        list.append(old); savedStatus[old.registration] = .notTracked
+        saved = list
+        savedCheckedAt = Date()
     }
 
     private func loadSampleDetails(_ hex: String) {

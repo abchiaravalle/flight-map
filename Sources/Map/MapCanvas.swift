@@ -203,11 +203,21 @@ struct MapCanvas: RepresentableBase {
                 MainActor.assumeIsolated { self?.slowUpdate() }
             }
             applyLook()
+            #if DEBUG
+            if UserDefaults.standard.bool(forKey: "testPan") { startTestPan() }
+            #endif
             return container
         }
 
+        private var lastSelectedHex: String?
+
         func update() {
+            Perf.shared.mapUpdates += 1
             if look != model.settings.look { applyLook() }
+            if model.selectedHex != lastSelectedHex {
+                lastSelectedHex = model.selectedHex
+                if model.selectedHex != nil { DispatchQueue.main.async { self.keepSelectionVisible() } }
+            }
             if let req = model.centerRequest, req.id != lastCenterID {
                 lastCenterID = req.id
                 if let span = req.spanDeg {
@@ -218,6 +228,53 @@ struct MapCanvas: RepresentableBase {
             }
             if radarOn != model.settings.showRadar { radarOn = model.settings.showRadar; refreshRadar(force: true) }
             slowUpdate()
+        }
+
+        #if DEBUG
+        /// Speed test: drag the map sideways at a steady speed for 6 s (like a finger pan), then pinch-zoom in.
+        private func startTestPan() {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(8))
+                print("FMPERF --- pan start")
+                let start = Date()
+                while Date().timeIntervalSince(start) < 6 {
+                    var c = map.centerCoordinate
+                    c.longitude += map.region.span.longitudeDelta * 0.004
+                    map.setCenter(c, animated: false)
+                    try? await Task.sleep(for: .milliseconds(16))
+                }
+                print("FMPERF --- zoom start")
+                let z = Date()
+                while Date().timeIntervalSince(z) < 3 {
+                    var r = map.region
+                    r.span.latitudeDelta *= 0.985; r.span.longitudeDelta *= 0.985
+                    map.setRegion(r, animated: false)
+                    try? await Task.sleep(for: .milliseconds(16))
+                }
+                print("FMPERF --- moves done")
+            }
+        }
+        #endif
+
+        /// After a tap, slide the map so the plane sits in the open part of the screen: above the bottom card on a
+        /// phone, right of the side panel on iPad/Mac. Doesn't move the map if the plane is already clear.
+        private func keepSelectionVisible() {
+            guard let hex = model.selectedHex, var pt = overlay.drawnAt[hex] else { return }
+            let o = overlay.rootOffset
+            pt = CGPoint(x: pt.x + o.x, y: pt.y + o.y)
+            let w = map.bounds.width, h = map.bounds.height
+            let wide = w >= 700
+            let safe = wide ? CGRect(x: 430, y: 90, width: max(100, w - 520), height: h - 180)
+                            : CGRect(x: 50, y: 200, width: w - 130, height: max(80, h * 0.5 - 200))
+            guard !safe.contains(pt) else { return }
+            let target = CGPoint(x: safe.midX, y: safe.midY)
+            let screenCenter = CGPoint(x: w / 2 + (pt.x - target.x), y: h / 2 + (pt.y - target.y))
+            #if os(macOS)
+            let c = map.convert(CGPoint(x: screenCenter.x, y: h - screenCenter.y), toCoordinateFrom: map)
+            #else
+            let c = map.convert(screenCenter, toCoordinateFrom: map)
+            #endif
+            if CLLocationCoordinate2DIsValid(c) { map.setCenter(c, animated: true) }
         }
 
         private func applyLook() {
@@ -248,6 +305,8 @@ struct MapCanvas: RepresentableBase {
 
         /// Trails, route line, airports, radar refresh: things that change every few seconds, not every frame.
         private func slowUpdate() {
+            let t0 = CACurrentMediaTime()
+            defer { Perf.shared.slowUpdates += 1; Perf.shared.slowUpdateMs += (CACurrentMediaTime() - t0) * 1000 }
             updateTrail()
             updateAirports()
             if radarOn, Date().timeIntervalSince(radarLoadedAt) > 600 { refreshRadar(force: false) }
@@ -267,7 +326,7 @@ struct MapCanvas: RepresentableBase {
         }
 
         private func updateTrail() {
-            guard let hex = model.selectedHex, model.settings.showTrail || true else { clearTrail(); return }
+            guard let hex = model.selectedHex else { if trail != nil || route != nil { clearTrail() }; return }
             let pts = model.trail(for: hex)
             let d = model.selectedDetails
             let key = "\(hex)-\(pts.count)-\(d?.route?.destination?.icao ?? "")-\(d?.routeLooksWrong ?? false)"
@@ -302,7 +361,13 @@ struct MapCanvas: RepresentableBase {
             if !keepKey { trailKey = "" }
         }
 
+        private var airportsKey = ""
         private func updateAirports() {
+            let r = map.visibleMapRect
+            let key = String(format: "%.0f,%.0f,%.0f,%@,%d", r.origin.x / 2000, r.origin.y / 2000, log2(r.size.width) * 4,
+                             model.selectedAirport?.icao ?? "", model.settings.showAirports ? 1 : 0)
+            if key == airportsKey { return }
+            airportsKey = key
             guard model.settings.showAirports else {
                 if !airportsShown.isEmpty { map.removeAnnotations(Array(airportsShown.values)); airportsShown = [:] }
                 return
@@ -358,7 +423,7 @@ struct MapCanvas: RepresentableBase {
         }
         #if os(iOS)
         nonisolated func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
-            MainActor.assumeIsolated { overlay.render() }
+            MainActor.assumeIsolated { overlay.mapMoved() }
         }
         #endif
 

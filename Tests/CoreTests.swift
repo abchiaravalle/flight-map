@@ -1,4 +1,5 @@
 import XCTest
+import MapKit
 
 
 final class DecoderTests: XCTestCase {
@@ -231,6 +232,27 @@ final class PlannerTests: XCTestCase {
         }
     }
 
+    /// A big empty view gets help from adsb.lol, capped per fill, and none once the view is loaded.
+    func testFillBurst() {
+        var p = FeedPlanner()
+        let t0 = Date(timeIntervalSince1970: 40_000)
+        let cells = (0..<10).map { CoverageCell(center: Geo.Point(lat: 30 + Double($0), lon: -90), radiusNM: 250) }
+        var t = t0, lol = 0, fi = 0
+        while t < t0.addingTimeInterval(30) {
+            if let r = p.next(cells: cells, now: t) {
+                p.willSend(r, now: t)
+                if case .cell(_, .adsblol) = r { lol += 1 } else { fi += 1 }
+            }
+            t = t.addingTimeInterval(0.1)
+        }
+        XCTAssertGreaterThan(lol, 0)
+        XCTAssertLessThanOrEqual(lol, FeedPlanner.burstMax)
+        // Every cell got fetched well before 10 s of adsb.fi alone would have done it.
+        XCTAssertLessThanOrEqual(lol + fi, 40)
+        p.resetBurstIfFilled(cells: cells)
+        XCTAssertEqual(p.burstUsed, 0)
+    }
+
     func testBackoffGrowsAndBlocksLonger() {
         var p = FeedPlanner()
         let t0 = Date(timeIntervalSince1970: 30_000)
@@ -387,5 +409,58 @@ final class RouteCheckTests: XCTestCase {
         // Parked at the origin gate: shown. Parked somewhere else entirely: hidden.
         XCTAssertTrue(RouteCheck.fits(plane: ap(33.64, -84.43), trackDeg: nil, onGround: true, origin: atl, destination: ap(39.8719, -75.2411)))
         XCTAssertFalse(RouteCheck.fits(plane: ap(41.97, -87.9), trackDeg: nil, onGround: true, origin: atl, destination: ap(39.8719, -75.2411)))
+    }
+}
+
+final class SavedPlaneTests: XCTestCase {
+    /// Every US plane in the saved public snapshot: the FAA rule must give the exact code each one broadcast.
+    func testNNumberMatchesRealPlanes() throws {
+        let url = try XCTUnwrap(Bundle(for: SavedPlaneTests.self).url(forResource: "nnumber_pairs", withExtension: "json"))
+        let pairs = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: String])
+        XCTAssertGreaterThan(pairs.count, 50)
+        var wrong: [String] = []
+        for (reg, hex) in pairs where NNumber.icao(reg) != hex { wrong.append("\(reg): got \(NNumber.icao(reg) ?? "nil"), real \(hex)") }
+        XCTAssertEqual(wrong, [])
+        XCTAssertEqual(NNumber.icao("N1"), "a00001")
+        XCTAssertEqual(NNumber.icao("N99999"), "adf7c7")
+        XCTAssertEqual(NNumber.icao("n526dn"), NNumber.icao("N526DN"))
+        XCTAssertNil(NNumber.icao("G-XLEA"))
+        XCTAssertNil(NNumber.icao("N0123"))      // can't start with 0
+        XCTAssertNil(NNumber.icao("NABC"))       // must start with a digit
+        XCTAssertNil(NNumber.icao("N1234IO"))    // I and O aren't used
+    }
+
+    func testWatchEvents() {
+        let on: Set = ["N1", "N2", "N3", "N4"]
+        let prev: [String: WatchEvents.State] = ["N1": .ground, "N2": .airborne, "N3": .airborne, "N4": .gone]
+        let now: [String: WatchEvents.State] = ["N1": .airborne, "N2": .ground, "N3": .gone, "N4": .airborne, "N5": .airborne]
+        let e = WatchEvents.events(previous: prev, current: now, alertsOn: on.union(["N5"]))
+        XCTAssertEqual(e.map { "\($0.registration) \($0.kind.rawValue)" }, ["N1 tookOff", "N2 landed", "N4 tookOff"])
+        // Out of coverage is not a landing; first check of a new plane is silent; alerts off = silent.
+        XCTAssertTrue(WatchEvents.events(previous: prev, current: now, alertsOn: []).isEmpty)
+    }
+
+    func testLearnAndNormalize() {
+        var s = SavedPlane(registration: " n526dn ")
+        XCTAssertEqual(s.registration, "N526DN")
+        let a = Aircraft(hex: "a69f90", callsign: "DAL500", registration: "N526DN", typeCode: "A359", lat: 34, lon: -90, altitudeFt: 40000)
+        s.learn(from: a)
+        XCTAssertEqual(s.hex, "a69f90"); XCTAssertEqual(s.typeCode, "A359"); XCTAssertEqual(s.lastCallsign, "DAL500")
+        let data = try! JSONEncoder().encode(s)
+        XCTAssertEqual(try! JSONDecoder().decode(SavedPlane.self, from: data), s)
+    }
+}
+
+
+final class MercatorTests: XCTestCase {
+    /// The plane layer's hand-written projection must land exactly where MapKit puts the same coordinate.
+    func testMatchesMapKit() {
+        for (lat, lon) in [(0.0, 0.0), (33.6367, -84.4281), (51.47, -0.4543), (-33.94, 151.17), (64.1, -21.9), (84.9, 179.9), (-84.9, -179.9)] {
+            let mine = Mercator.point(lat: lat, lon: lon)
+            let mk = MKMapPoint(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+            XCTAssertEqual(mine.x, mk.x, accuracy: 0.5)
+            XCTAssertEqual(mine.y, mk.y, accuracy: 0.5)
+        }
+        XCTAssertEqual(Mercator.worldWidth, MKMapSize.world.width)
     }
 }
