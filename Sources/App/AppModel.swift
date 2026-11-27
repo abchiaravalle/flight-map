@@ -40,6 +40,8 @@ struct FlightDetails: Equatable {
     var route: FlightRoute?
     var routeChecked = false
     var routeLooksWrong = false
+    /// What the card and map actually show (published route checked against where this flight took off).
+    var resolved: RouteResolver.Result?
     var photo: AircraftPhoto?
     var photoChecked = false
     var track: [TrackPoint] = []
@@ -361,7 +363,23 @@ final class AppModel {
         details[hex]?.route = route
         details[hex]?.routeChecked = true
         details[hex]?.routeLooksWrong = route.map { !routeFits($0, hex: hex) } ?? false
-        routeVersion &+= 1
+        resolveRoute(hex: hex)
+    }
+
+    /// Combine the published route with where the plane's own path says it took off.
+    func resolveRoute(hex: String) {
+        guard var d = details[hex], let a = store.aircraft[hex] else { return }
+        // Wait for the route lookup; the path may still be loading (then a fitting route shows as "plausible").
+        guard d.routeChecked || d.trackChecked else { return }
+        let takeoff = d.trackChecked ? RouteResolver.takeoff(from: d.track, airports: catalog.airports) : nil
+        let pathDone = d.trackChecked
+        let r = RouteResolver.resolve(route: d.routeChecked ? d.route : nil, takeoff: takeoff,
+                                      pathChecked: pathDone && d.routeChecked,
+                                      plane: Geo.Point(lat: a.lat, lon: a.lon), trackDeg: a.trackDeg, onGround: a.onGround)
+        // Don't show a published route that the path then contradicts: until the path is in, only a route that
+        // also fits the plane's position and heading is shown.
+        if d.resolved != r { d.resolved = r; details[hex] = d; routeVersion &+= 1 }
+        if debugLog { timing(hex, "resolved \(String(describing: r))") }
     }
 
     private func loadRoute(hex: String, callsign: String?) async {
@@ -420,7 +438,7 @@ final class AppModel {
     /// Flight path so far from adsb.lol (one request per tapped plane, from the share of the daily budget the map
     /// never touches). If the budget is spent, the trail still grows from what this app has seen.
     private func loadTrack(hex: String) async {
-        guard planner.lolOneOffAllowed(now: Date()) else { details[hex]?.trackChecked = true; return }
+        guard planner.lolOneOffAllowed(now: Date()) else { details[hex]?.trackChecked = true; resolveRoute(hex: hex); return }
         planner.countLol(Date())
         requestLog[.adsblol, default: 0] += 1
         if debugLog { print("FMLOG \(Date().timeIntervalSince1970) REQ adsblol trace \(hex)") }
@@ -431,6 +449,7 @@ final class AppModel {
         details[hex]?.track = pts
         details[hex]?.trackChecked = true
         routeVersion &+= 1
+        resolveRoute(hex: hex)
     }
 
     /// The trail to draw: adsb.lol's path for this flight, then what we've seen since, ending at the plane.
@@ -747,11 +766,12 @@ final class AppModel {
         }
         if d.bool(forKey: "tapAirline") {
             // Live tap test: select an airline flight in view (has a callsign like DAL123), as a finger tap would.
+            // -tapCallsign XXX picks that flight if it's in view.
             let b = visibleBox
-            if let a = store.aircraft.values.filter({ b.contains(Geo.Point(lat: $0.lat, lon: $0.lon)) && !$0.onGround
-                && ($0.callsign.map { catalog.airline(forCallsign: $0) != nil } ?? false) }).sorted(by: { $0.hex < $1.hex }).first {
-                select(a.hex)
-            }
+            let want = d.string(forKey: "tapCallsign")
+            let cands = store.aircraft.values.filter({ b.contains(Geo.Point(lat: $0.lat, lon: $0.lon)) && !$0.onGround
+                && ($0.callsign.map { catalog.airline(forCallsign: $0) != nil } ?? false) }).sorted(by: { $0.hex < $1.hex })
+            if let a = cands.first(where: { want != nil && $0.callsign == want }) ?? cands.first { select(a.hex) }
         }
         switch d.string(forKey: "sheet") {
         case "settings": showingSettings = true
@@ -789,6 +809,7 @@ final class AppModel {
            let r = DetailDecoder.route(data), r.callsign == a.callsign {
             d.route = r
             d.routeLooksWrong = !routeFits(r, hex: hex)
+            d.routeChecked = true
             // The real path this plane flew (adsb.lol), shifted so it ends where the sample plane is now.
             if let tu = Bundle.main.url(forResource: "sample_trace", withExtension: "json"), let td = try? Data(contentsOf: tu) {
                 var pts = DetailDecoder.trace(td)
@@ -800,5 +821,6 @@ final class AppModel {
             }
         }
         details[hex] = d
+        resolveRoute(hex: hex)
     }
 }

@@ -21,7 +21,7 @@ Every plane on the map comes from public, volunteer-run ADS-B networks. The app 
 |---|---|---|
 | [adsb.fi](https://adsb.fi) | Live positions (main) | Open data, personal non-commercial use, credit with link. 1 request/second |
 | [adsb.lol](https://adsb.lol) | Backup positions, flight paths | ODbL 1.0. 500 requests/day without a key |
-| [adsbdb](https://www.adsbdb.com) | Routes by flight number | Free public API |
+| [adsbdb](https://www.adsbdb.com) | Published routes by flight number (checked against where each flight actually took off; see below) | Free public API |
 | [Planespotters.net](https://www.planespotters.net/photo/api) | Aircraft photos | Photo API terms: photographer credited next to the photo, photo links to its page, images never stored |
 | [RainViewer](https://www.rainviewer.com/api.html) | Weather radar | Free for personal use, credit with link |
 | [aviationweather.gov](https://aviationweather.gov/data/api/) | Airport weather | US government (NOAA), public domain |
@@ -30,6 +30,14 @@ Every plane on the map comes from public, volunteer-run ADS-B networks. The app 
 | Apple Maps | Base map | Apple |
 
 OpenSky Network is not used: its terms require a written license for any live app.
+
+## Routes you can trust
+
+Published routes are keyed by flight number, and airlines reuse flight numbers for different trips: in a live check of
+12 flights the listed origin was wrong for 11. So the app reads where THIS flight took off from its own path (adsb.lol)
+and shows the published route only when that take-off airport matches and the plane is heading for the listed
+destination. Otherwise it shows the real take-off airport and how long ago it left (`RouteResolver` in
+`Sources/Core/Geo.swift`, unit tested).
 
 ## Being a good citizen
 

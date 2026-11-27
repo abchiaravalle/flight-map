@@ -127,6 +127,8 @@ public struct FlightRoute: Equatable, Sendable {
     public var airlineICAO: String?
     public var origin: Airport?
     public var destination: Airport?
+    /// Some published routes are two legs (origin -> midpoint -> destination).
+    public var midpoint: Airport? = nil
 }
 
 public struct AircraftPhoto: Equatable, Sendable {
@@ -175,7 +177,8 @@ public enum DetailDecoder {
                            iataFlight: fr["callsign_iata"] as? String,
                            airlineName: airline?["name"] as? String,
                            airlineICAO: airline?["icao"] as? String,
-                           origin: airport(fr["origin"]), destination: airport(fr["destination"]))
+                           origin: airport(fr["origin"]), destination: airport(fr["destination"]),
+                           midpoint: airport(fr["midpoint"]))
     }
 
     /// api.planespotters.net/pub/photos/hex/<hex>

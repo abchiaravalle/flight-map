@@ -256,3 +256,93 @@ public enum Mercator {
         return ((lon + 180) / 360 * worldWidth, (0.5 - log((1 + s) / (1 - s)) / (4 * .pi)) * worldWidth)
     }
 }
+
+
+/// Decides what route to show for a tapped flight.
+///
+/// Published routes (adsbdb) are keyed by flight number, and airlines reuse flight numbers for different trips, so on
+/// 2026-11-27 the listed origin was wrong for 11 of 12 flights checked against where they really took off. The plane's
+/// own path (adsb.lol trace) shows where THIS flight took off, so:
+/// - path take-off airport = listed origin (or the listed midpoint) -> show the published route (confirmed)
+/// - path take-off airport known but different -> show only where it took off (the published destination is for
+///   some other trip)
+/// - no take-off seen (first heard already high, e.g. arriving from the ocean) -> show the published route only if
+///   the plane is on its line and flying toward its destination (RouteCheck)
+public enum RouteResolver {
+    public enum Result: Equatable, Sendable {
+        case confirmed(origin: Airport, destination: Airport)       // take-off matches the published route
+        case plausible(origin: Airport, destination: Airport)       // no take-off seen; route fits position + heading
+        case originOnly(origin: Airport, since: Date)               // took off here; destination not known
+        case unknown
+
+        public var origin: Airport? {
+            switch self { case .confirmed(let o, _), .plausible(let o, _), .originOnly(let o, _): return o; case .unknown: return nil }
+        }
+        public var destination: Airport? {
+            switch self { case .confirmed(_, let d), .plausible(_, let d): return d; default: return nil }
+        }
+    }
+
+    public struct Takeoff: Equatable, Sendable {
+        public var airport: Airport
+        public var time: Date
+    }
+
+    /// Where the current flight leg began: its first point on the ground, or low and close to an airport.
+    public static func takeoff(from track: [TrackPoint], airports: [Airport]) -> Takeoff? {
+        guard let first = track.first else { return nil }
+        // Use the last ground point before it got airborne (taxi), else the first point if it's still low.
+        var start = first
+        if first.onGround, let lastGround = track.prefix(400).last(where: \.onGround) { start = lastGround }
+        let low = start.onGround || (start.altitudeFt ?? 99_999) <= 6_000
+        guard low else { return nil }
+        let p = Geo.Point(lat: start.lat, lon: start.lon)
+        let limit = start.onGround ? 6.0 : 14.0
+        var best: (Airport, Double)?
+        for a in airports where abs(a.lat - p.lat) < 0.5 {
+            let d = Geo.distanceNM(p, Geo.Point(lat: a.lat, lon: a.lon))
+            if d < limit, best == nil || d < best!.1 || (d < best!.1 + 2 && a.isMajor && !best!.0.isMajor) { best = (a, d) }
+        }
+        return best.map { Takeoff(airport: $0.0, time: start.time) }
+    }
+
+    /// Away from both airports, the plane must be flying roughly toward the destination (within 100 degrees).
+    static func heading(_ trk: Double?, from p: Geo.Point, onGround: Bool, toward d: Airport, awayFrom o: Airport) -> Bool {
+        guard let trk, !onGround else { return true }
+        let dp = Geo.Point(lat: d.lat, lon: d.lon), op = Geo.Point(lat: o.lat, lon: o.lon)
+        guard Geo.distanceNM(p, dp) > 80, Geo.distanceNM(p, op) > 40 else { return true }
+        let diff = abs(((trk - Geo.bearing(p, dp)) + 540).truncatingRemainder(dividingBy: 360) - 180)
+        return diff <= 100
+    }
+
+    static func same(_ a: Airport?, _ b: Airport?) -> Bool {
+        guard let a, let b else { return false }
+        if !a.icao.isEmpty, a.icao == b.icao { return true }
+        if !a.iata.isEmpty, a.iata == b.iata { return true }
+        // Same field under two codes (rare): within 3 NM.
+        return Geo.distanceNM(Geo.Point(lat: a.lat, lon: a.lon), Geo.Point(lat: b.lat, lon: b.lon)) < 3
+    }
+
+    /// `takeoff`: nil = path not loaded yet or no take-off in it. `pathChecked`: the path lookup has finished.
+    public static func resolve(route: FlightRoute?, takeoff: Takeoff?, pathChecked: Bool,
+                               plane: Geo.Point, trackDeg: Double?, onGround: Bool) -> Result? {
+        if let t = takeoff {
+            if let r = route, let o = r.origin, let d = r.destination {
+                var leg: (Airport, Airport)?
+                if same(o, t.airport) { leg = (o, r.midpoint ?? d) }          // two-leg route: this leg ends at the midpoint
+                else if let m = r.midpoint, same(m, t.airport) { leg = (m, d) }
+                if let (lo, ld) = leg, heading(trackDeg, from: plane, onGround: onGround, toward: ld, awayFrom: lo) {
+                    return .confirmed(origin: lo, destination: ld)
+                }
+            }
+            return .originOnly(origin: t.airport, since: t.time)
+        }
+        // No take-off point (yet).
+        if let r = route, let o = r.origin, let d = r.destination,
+           RouteCheck.fits(plane: plane, trackDeg: trackDeg, onGround: onGround,
+                           origin: Geo.Point(lat: o.lat, lon: o.lon), destination: Geo.Point(lat: d.lat, lon: d.lon)) {
+            return .plausible(origin: o, destination: d)
+        }
+        return pathChecked ? .unknown : nil      // nil = still waiting for the path
+    }
+}

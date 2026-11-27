@@ -464,3 +464,49 @@ final class MercatorTests: XCTestCase {
         XCTAssertEqual(Mercator.worldWidth, MKMapSize.world.width)
     }
 }
+
+
+final class RouteResolverTests: XCTestCase {
+    static let catalog = Catalog.bundled()
+    func ap(_ code: String) -> Airport { Self.catalog.airport(code: code)! }
+    func fixture(_ n: String) throws -> Data {
+        try Data(contentsOf: XCTUnwrap(Bundle(for: RouteResolverTests.self).url(forResource: n, withExtension: "json")))
+    }
+    func route(_ o: String, _ d: String, mid: String? = nil) -> FlightRoute {
+        FlightRoute(callsign: "TST1", iataFlight: nil, airlineName: nil, airlineICAO: nil, origin: ap(o), destination: ap(d),
+                    midpoint: mid.map(ap))
+    }
+
+    /// The saved real path (Delta 757 N6701) starts on the ground at Atlanta.
+    func testTakeoffFromRealPath() throws {
+        let t = try XCTUnwrap(RouteResolver.takeoff(from: DetailDecoder.trace(try fixture("adsblol_trace")), airports: Self.catalog.airports))
+        XCTAssertEqual(t.airport.iata, "ATL")
+    }
+
+    func testDecisions() {
+        let atl = ap("ATL")
+        let t = RouteResolver.Takeoff(airport: atl, time: Date())
+        let overTN = Geo.Point(lat: 35.8, lon: -86.4)        // between ATL and ORD
+        // Take-off matches the published origin and the plane heads for the destination: full route.
+        XCTAssertEqual(RouteResolver.resolve(route: route("ATL", "ORD"), takeoff: t, pathChecked: true, plane: overTN, trackDeg: 330, onGround: false),
+                       .confirmed(origin: atl, destination: ap("ORD")))
+        // Published route is another trip on the same flight number (11 of 12 real cases on 2026-11-27): show where it took off.
+        if case .originOnly(let o, _)? = RouteResolver.resolve(route: route("DTW", "PHX"), takeoff: t, pathChecked: true, plane: overTN, trackDeg: 330, onGround: false) {
+            XCTAssertEqual(o.iata, "ATL")
+        } else { XCTFail("expected origin only") }
+        // Same origin but flying away from the published destination (the return leg): origin only.
+        if case .originOnly? = RouteResolver.resolve(route: route("ATL", "ORD"), takeoff: t, pathChecked: true, plane: overTN, trackDeg: 150, onGround: false) {} else {
+            XCTFail("a plane flying away from the destination must not show it")
+        }
+        // Two-leg route, plane on the second leg.
+        XCTAssertEqual(RouteResolver.resolve(route: route("MIA", "ORD", mid: "ATL"), takeoff: t, pathChecked: true, plane: overTN, trackDeg: 330, onGround: false),
+                       .confirmed(origin: atl, destination: ap("ORD")))
+        // No take-off seen (arrived from the ocean): published route only if it fits position + heading.
+        let nearLAX = Geo.Point(lat: 32.9, lon: -116.9)
+        XCTAssertEqual(RouteResolver.resolve(route: route("PTY", "LAX"), takeoff: nil, pathChecked: true, plane: nearLAX, trackDeg: 315, onGround: false),
+                       .plausible(origin: ap("PTY"), destination: ap("LAX")))
+        XCTAssertEqual(RouteResolver.resolve(route: route("SEA", "LAS"), takeoff: nil, pathChecked: true, plane: overTN, trackDeg: 20, onGround: false), .unknown)
+        // Still waiting for the path and the route doesn't fit: show nothing yet (placeholder), never a wrong route.
+        XCTAssertNil(RouteResolver.resolve(route: route("SEA", "LAS"), takeoff: nil, pathChecked: false, plane: overTN, trackDeg: 20, onGround: false))
+    }
+}

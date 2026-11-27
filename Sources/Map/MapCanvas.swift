@@ -373,7 +373,7 @@ struct MapCanvas: RepresentableBase {
             guard let hex = model.selectedHex else { if trail != nil || route != nil { clearTrail() }; return }
             let pts = model.trail(for: hex)
             let d = model.selectedDetails
-            let key = "\(hex)-\(pts.count)-\(d?.route?.destination?.icao ?? "")-\(d?.route?.origin?.icao ?? "")-\(d?.routeLooksWrong ?? false)"
+            let key = "\(hex)-\(pts.count)-\(d?.resolved?.destination?.icao ?? "")-\(d?.resolved?.origin?.icao ?? "")"
             if key == trailKey { return }
             trailKey = key
             clearTrail(keepKey: true)
@@ -390,7 +390,7 @@ struct MapCanvas: RepresentableBase {
                 map.addOverlay(t, level: .aboveRoads)
                 trail = t
             }
-            if let a = model.store.aircraft[hex], let dest = d?.route?.destination, d?.routeLooksWrong == false, !a.onGround {
+            if let a = model.store.aircraft[hex], let dest = d?.resolved?.destination, !a.onGround {
                 let here = Geo.Point(lat: a.lat, lon: a.lon)
                 // Dotted line ahead to the destination. Until the flown path arrives, a faint line back to the
                 // origin too, so the whole route shows the moment the route is known.
@@ -399,7 +399,7 @@ struct MapCanvas: RepresentableBase {
                 let r = RoutePolyline(coordinates: &coords, count: coords.count)
                 map.addOverlay(r, level: .aboveRoads)
                 route = r
-                if pts.count < 2, let o = d?.route?.origin {
+                if pts.count < 2, let o = d?.resolved?.origin {
                     var back = Geo.greatCircle(Geo.Point(lat: o.lat, lon: o.lon), here, segments: 48).map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
                     let b = RoutePolyline(coordinates: &back, count: back.count)
                     b.title = "behind"

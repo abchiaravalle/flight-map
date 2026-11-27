@@ -16,11 +16,18 @@ struct FlightCard: View {
                     Capsule().fill(.secondary.opacity(0.5)).frame(width: 36, height: 5).frame(maxWidth: .infinity)
                         .padding(.top, -6).accessibilityHidden(true)
                 }
-                header(a, airline: airline, route: d?.route)
+                header(a, airline: airline, route: d?.resolved?.destination != nil ? d?.route : nil)
                 if let saved = model.savedEntry(for: a), saved.kind == .flownOn { flownBadge(saved) }
-                if let d, let r = d.route, !d.routeLooksWrong { RouteStrip(route: r, aircraft: a).transition(.opacity) }
-                else if d?.routeLooksWrong == true { routeUnsure }
-                else if d?.routeChecked != true, a.callsign != nil { RouteStrip.placeholder }
+                switch d?.resolved {
+                case .confirmed(let o, let dest)?, .plausible(let o, let dest)?:
+                    RouteStrip(origin: o, destination: dest, aircraft: a).transition(.opacity)
+                case .originOnly(let o, let since)?:
+                    OriginOnlyStrip(origin: o, since: since, aircraft: a).transition(.opacity)
+                case .unknown?:
+                    EmptyView()
+                case nil:
+                    if a.callsign != nil { RouteStrip.placeholder }
+                }
                 TimelineView(.periodic(from: .now, by: 1)) { ctx in stats(a, at: ctx.date) }
                 actions(a)
                 if !compact || expanded {
@@ -46,7 +53,7 @@ struct FlightCard: View {
                     else if g.translation.height > 30 { if expanded { expanded = false } else { model.select(nil) } }
                 }
             })
-            .animation(.easeOut(duration: 0.2), value: model.selectedDetails?.routeChecked)
+            .animation(.easeOut(duration: 0.2), value: model.selectedDetails?.resolved)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("flightCard")
         }
@@ -96,12 +103,6 @@ struct FlightCard: View {
         if let r = a.registration { codes.append(r) }
         if codes.isEmpty { codes.append(a.hex.uppercased()) }
         return (who, codes.joined(separator: " · "))
-    }
-
-    private var routeUnsure: some View {
-        Label("This flight number's published route doesn't match where the plane is, so it's hidden.", systemImage: "questionmark.circle")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
     }
 
     private func stats(_ a: Aircraft, at t: Date) -> some View {
@@ -187,9 +188,10 @@ struct FlightCard: View {
     }
 
     private func shareText(_ a: Aircraft) -> String {
-        let r = model.selectedDetails?.route
+        let r = model.selectedDetails?.resolved
         var s = a.title
         if let o = r?.origin?.code, let d = r?.destination?.code { s += " \(o) to \(d)" }
+        else if let o = r?.origin?.code { s += " from \(o)" }
         s += ", \(model.settings.units.altitude(a.altitudeFt, onGround: a.onGround))"
         return s
     }
@@ -239,7 +241,8 @@ struct DetailRow: View {
 /// Origin -> destination with a progress line and the plane on it.
 struct RouteStrip: View {
     @Environment(AppModel.self) private var model
-    let route: FlightRoute
+    let origin: Airport
+    let destination: Airport
     let aircraft: Aircraft
 
     /// Same size as the real strip, shown while the route is being looked up (no jump when it arrives).
@@ -261,7 +264,7 @@ struct RouteStrip: View {
         RoundedRectangle(cornerRadius: 4).fill(.white.opacity(0.12)).frame(width: w, height: h)
     }
     var body: some View {
-        let o = route.origin, d = route.destination
+        let o: Airport? = origin, d: Airport? = destination
         let progress: Double? = {
             guard let o, let d else { return nil }
             let op = Geo.Point(lat: o.lat, lon: o.lon), dp = Geo.Point(lat: d.lat, lon: d.lon)
@@ -354,5 +357,38 @@ struct PhotoView: View {
         } else if !checked {
             RoundedRectangle(cornerRadius: 18).fill(.white.opacity(0.06)).frame(height: 170).overlay(ProgressView())
         }
+    }
+}
+
+
+/// The flight's take-off airport is known from its own path, but its destination isn't (no matching published route).
+struct OriginOnlyStrip: View {
+    @Environment(AppModel.self) private var model
+    let origin: Airport
+    let since: Date
+    let aircraft: Aircraft
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+            let mins = max(0, Int(ctx.date.timeIntervalSince(since) / 60))
+            let flown = Geo.distanceNM(Geo.Point(lat: origin.lat, lon: origin.lon), Geo.Point(lat: aircraft.lat, lon: aircraft.lon))
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(origin.code).font(.title3.weight(.bold).monospaced())
+                    Text(origin.city.isEmpty ? origin.name : origin.city).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Image(systemName: "airplane").foregroundStyle(Theme.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(aircraft.onGround ? "On the ground" : "Took off \(mins < 60 ? "\(mins) min" : "\(mins / 60) h \(mins % 60) min") ago")
+                        .font(.subheadline.weight(.semibold))
+                    Text(aircraft.onGround ? " " : "\(model.settings.units.distance(flown)) from \(origin.code) · destination unknown")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(12)
+        .background(.white.opacity(0.06), in: .rect(cornerRadius: 18))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("originOnly")
     }
 }
